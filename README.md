@@ -30,8 +30,9 @@ unverified/BLOCKED items) is recorded in
 | `.github/workflows/` | CI/build matrix, stable/development releases, commit-message check, changelog categories. |
 | `docs/build-manifest.md` | Build baseline, toolchain, artifacts, licenses, verification status and BLOCKED items; final post-fix build in §10. |
 | `docs/fix-report.md` | Stability-fix report: findings, changes, actual commands/results, artifacts, residual risks, rollback and follow-ups. |
-| `scripts/` | Unified lint/verification entry points (`lint.py`, `verify.py`, suppressions). |
-| `tests/` | Pure-Python offline USBDBG protocol/timeout/frame model tests (not hardware validation). |
+| `scripts/` | Unified lint/verification entry points (`lint.py`, `cpp_tests.py`, `verify.py`, suppressions). |
+| `tests/` | Pure-Python offline USBDBG reference model (45 cases). **Not production C++/Qt tests.** |
+| `tests/cpp/` | Production C++ Qt Test target: compiles the real transport/IO/decoder against fake transports (no hardware). |
 | `LICENSE` | MIT license for this outer repository. |
 
 The planning and review documents that govern this work (`FromGPT/CanMV_K230_IDE_调研与修复大纲.md`
@@ -51,6 +52,11 @@ this repository and are not tracked by this git repository.
 See [`docs/build-manifest.md`](docs/build-manifest.md) for exact versions,
 installation paths, the T00 baseline build result (run by the project Lead) and
 the verification status. **No hardware test result is claimed by this README.**
+
+> **Status: candidate build, not accepted as stable.** The R1–R4 fixes from the
+> second review (`FromGPT/CanMV_修复交付二次审阅.md`) are implemented and covered
+> by production C++ Qt Tests with fake transports; real-board/UI acceptance
+> remains **BLOCKED**.
 
 ## Building on Windows
 
@@ -305,15 +311,19 @@ camera registration are disabled in this build anyway (see the CLI section).
 See the acceptance matrix in [`docs/build-manifest.md`](docs/build-manifest.md).
 Do not mark a hardware item as passed without a run log.
 
-Useful offline checks that do not build or touch hardware:
+Useful offline checks (no real hardware; `verify.py` builds/runs the C++ test
+target but does not build the IDE):
 
 ```powershell
 git submodule status                              # submodule at pinned commit
+python scripts\verify.py                          # lint + Python model + production C++ Qt Tests
+python scripts\verify.py --skip-cpp-tests         # no Qt toolchain: skip C++ test build
+python scripts\cpp_tests.py                       # only build/run tests/cpp (13 Qt Test functions)
+python tests\run_tests.py                         # only the 45-case Python reference model
 python -m py_compile make.py                      # build-script syntax
-ruff check --isolated --select E4,E7,E9,F make.py # optional Python lint, if ruff is installed
 python make.py --help                             # CLI compatibility
 pwsh -NoProfile -File .\package.ps1 -DryRun       # resolve packaging config
-# YAML/JSON parse checks for .github/workflows/*, then a real baseline build:
+# YAML/JSON parse checks for .github/workflows/*, then an IDE build:
 python make.py --no-sign-application --no-sign-installer
 ```
 
@@ -321,13 +331,23 @@ After a successful build, the remaining non-hardware smoke test is launching
 `build\bin\canmvide.exe` (or `build\install\bin\canmvide.exe` after install/
 packaging) and checking that the UI starts; record the actual command and output
 before calling it verified. The T00 baseline compile result and the final
-post-fix build/installer record are in
+candidate build/installer record are in
 [`docs/build-manifest.md`](docs/build-manifest.md) (§10); a compile success is
 not a hardware or UI smoke test. The actual fix/verification commands and logs
-(including `-list_ports` smoke test and the 45 offline model tests) are recorded
-in [`docs/fix-report.md`](docs/fix-report.md). For protocol/timeout/frame-assembly
-logic, use the offline tests under `tests/` (separate task) rather than real
-hardware; see `docs/build-manifest.md` for details.
+are recorded in [`docs/fix-report.md`](docs/fix-report.md). In short:
+
+- `tests/` (45 cases) is a **pure-Python reference model**; it does not load Qt
+  or production C++ and is **not** a production regression gate.
+- `tests/cpp/` (13 Qt Test functions) compiles the production transport / IO
+  parser / decoder / shutdown gate and drives them through fake transports; it
+  is the R1–R4 regression suite, but still not hardware acceptance.
+- Shutdown has **no hard upper bound**: `OpenMVShutdownGate` delays completion
+  until every owned worker thread has actually exited and shows a notice after
+  1.5s; a stuck worker can keep shutdown pending (never `QThread::terminate`).
+- Serial `overallTimer` is a **read-phase timeout**, not an end-to-end command
+  transaction deadline; start/stop remain synchronous control flow with bounded
+  wait helpers, not a complete asynchronous state machine. See the review items
+  R5 and `docs/fix-report.md` for the remaining event-reentrancy caveats.
 
 ## Project constraints
 

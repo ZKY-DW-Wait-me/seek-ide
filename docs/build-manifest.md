@@ -458,8 +458,11 @@ License-related observations / gaps:
 - **Hardware tests:** BLOCKED (no board/firmware attached); includes
   bootloader/DFU/firmware update, flash erase, bricked-board recovery and
   camera registration; see §7.3.
-- **Protocol/timeout/frame-assembly tests:** offline test suite is a separate
-  task (`tests/` / `scripts/`); not part of this change.
+- **Protocol/timeout/frame-assembly tests:** covered offline by (a) the
+  pure-Python reference model in `tests/` (45 cases; model only, not production
+  C++) and (b) the production C++ Qt Test target in `tests/cpp/` (13 cases;
+  compiles real transport/IO/decoder with fake devices, no hardware). Zero
+  findings there does not replace hardware acceptance.
 
 ### 7.3 BLOCKED items (no hardware)
 
@@ -475,12 +478,12 @@ IDE build and logs when executed:
 | Image | 30-minute high-resolution preview, 4-hour common load, bounded queue/memory, recording of actual resolution/FPS/memory |
 | Exception recovery | Unplug during preview/upload, board reboot, backend exit; UI survives; stale results do not contaminate a new session; no automatic replay of side-effecting scripts |
 | File integrity | Upload interruption/reconnect/slow storage; no false success; user files not silently overwritten/deleted |
-| Exit | Idle/connected/uploading/stopping × 20 rounds; target 5 s close budget; no leftover process; save prompt |
+| Exit | Idle/connected/uploading/stopping × 20 rounds; **no hard close deadline** — shutdown must wait for owned worker threads to exit (notice after 1.5 s), no leftover process; save prompt |
 | Platform | Windows DPI/multi-monitor, macOS Intel/ARM, Linux language/port permissions; each recorded separately |
 | Protocol/runtime | Legacy/v2 negotiation, serial handshake, actual image frame timing; firmware update flows are disabled in this build (see below) |
 | Firmware update / bootloader / DFU | Disabled at compile time (`OPENMV_BOOTLOADER_UPDATE_ENABLED 0`): `-auto_update`/`-auto_erase` only warn + normal connection; no flash/erase; no bricked-board recovery flow. Hardware validation is **BLOCKED** (unsupported by design). |
 | Camera registration | Disabled at compile time (`OPENMV_CAM_REGISTRATION_ENABLED 0`): `-form_key` only warns; no OpenMV cloud registration request. **BLOCKED / not applicable**. |
-| New-plugin comparison (T02) | Build/run the official VS Code extension against the user's firmware and compare with the old IDE |
+| New-plugin comparison (T02) | Build/run the official VS Code extension against the user's firmware and compare with the old IDE. **Route/scope choice**, not a technical blocker: the official `kendryte/canmv-vscode-extension` repository is available, but T02 comparison/migration is deferred outside this old-IDE reliability round (shown as BLOCKED in the acceptance matrix because it was not executed here). |
 
 No firmware flashing, boot-script modification, board file deletion or user
 hardware-control execution is performed by the tests described here; the K230
@@ -508,12 +511,20 @@ build disables firmware update/recovery and camera registration (see §3.5).
      packaging) and record a smoke-test result (no board required).
    - Do not present the T00 compile as a UI/hardware test; record the actual
      smoke-test command/output before calling it verified.
-3. **Offline protocol/unit tests (separate task):**
-   - simulate short reads/writes, no response, disconnect, cancel and late
-     responses, frame-boundary/late-response handling and MTU budgets without
-     touching real hardware
+3. **Offline protocol/unit tests and static checks:**
+   - `python scripts\verify.py` — lint (ruff + cppcheck), pure-Python reference
+     model (`tests/run_tests.py`, 45 cases), and the production C++ Qt Test
+     target (`tests/cpp`, 13 cases; `--skip-cpp-tests` if no Qt toolchain).
+   - `python scripts\cpp_tests.py` builds `tests/cpp` and runs it with
+     `QT_QPA_PLATFORM=offscreen`; log `build/lint/cpp-tests.log`.
+   - C++ tests compile the production transport/IO/decoder/shutdown-gate sources
+     and use fake byte/signal transports to cover R1 display starvation, R2
+     over-budget worker shutdown, R3 protocol-marker resync (including a late
+     tail after the old drain window and marker-required reopen), and R4 normal
+     multi-chunk/MTU/budget/cancel paths. They do **not** constitute hardware
+     acceptance and the Python model is **not** production C++.
    - static analysis/lint for the touched plugin files; a clean build alone is
-     not proof of absence of defects
+     not proof of absence of defects.
 4. **Hardware acceptance (BLOCKED until a board/firmware is available):**
    - use the acceptance matrix in §7.3 and the plan's reporting format
      (task ID, baseline, code facts, design, files/commit, commands + actual
@@ -529,11 +540,12 @@ its output/log is retained. Items without hardware or a run log are
    Baseline log `canmv_ide/build/baseline-build.log`: 648 targets, 0 errors,
    12 warning lines (3 upstream `QtCreatorPchGui` invalid-PCH warnings — fixed
    by `SKIP_PCH` on the app target — and 9 OpenMV plugin warnings cleared by the
-   follow-up fixes). The post-fix `make.py` build and installer completed with
-   exit 0 and 0 warning/0 error lines in `canmv_ide/build/make-final.log`;
-   artifacts and checksums are in §10 and `docs/fix-report.md`. Actual UI and
-   hardware acceptance remains **BLOCKED** (no board/firmware in this
-   environment).
+   follow-up fixes). The R1–R4 rebuild and installer completed with exit 0 and
+   `0` warning / `0` error lines in
+   `canmv_ide/build/make-final-r1-r4.log`; artifacts, checksums and test
+   evidence are in §10 and `docs/fix-report.md`. This is a **candidate build**,
+   not a stable release; actual UI and hardware acceptance remains **BLOCKED**
+   (no board/firmware in this environment).
 2. **CI not executed.** Verify the first GitHub run; in particular
    `install-qt-action` with Qt 6.5.3 + `tools_mingw90`/`tools_ifw`, the
    unsigned/signed Windows branches, release asset naming and changelog config.
@@ -557,11 +569,22 @@ its output/log is retained. Items without hardware or a run log are
    Hardware verification of those upstream flows is BLOCKED; do not re-enable
    or advertise them without a board-test plan.
 
-## 10. Final post-fix build record (Lead)
+## 10. Candidate build and R1–R4 verification record
 
 Date: 2026-12-14 (Asia/Shanghai). Host: Windows, Qt 6.5.3 `mingw_64`, MinGW
-11.2.0, CMake 3.30.5, Ninja 1.12.1, Qt Installer Framework 4.7.0. Submodule
-`qt-creator` fix commit: `d662bc26cabd0d52cb6a5099f7953173a6ffddf1`.
+11.2.0, CMake 3.30.5, Ninja 1.12.1, Qt Installer Framework 4.7.0.
+**Status: candidate build; not accepted as stable.**
+
+Commits (independent per review item; details in `docs/fix-report.md`):
+
+| Step | Qt submodule | Outer repository |
+|---|---|---|
+| Initial delivery (S01–S09) | `d662bc26` | `f1f4700` |
+| R1 display starvation | `a4dc5699` | `fab626e9` |
+| R2 shutdown lifecycle | `519aab95` | `f6d5d520` |
+| R3 late-tail protocol resync | `0699e622` | `f923e13b` |
+| R4 production C++ Qt Tests | — | `89fa9c98` |
+| R5 docs + candidate build | — | commit containing this section |
 
 Command (run from `canmv_ide/` with default environment; toolchain auto-detected):
 
@@ -569,36 +592,52 @@ Command (run from `canmv_ide/` with default environment; toolchain auto-detected
 python make.py --no-sign-application --no-sign-installer
 ```
 
-Result: **exit 0**; full log `build/make-final.log` (1465 lines, 0 `warning:`,
-0 `error:` lines). The build tree was installed to `build/install` (Qt runtime
-deployed), archived and packaged with IFW.
+Result: **exit 0**; full log `build/make-final-r1-r4.log`
+(1476 lines, 0 `warning:` lines, 0 `error:` lines). The build tree was installed to
+`build/install` (Qt runtime deployed), archived and packaged with IFW.
 
 | Artifact | Size | SHA-256 |
 |---|---:|---|
-| `build/canmv-ide-windows-4.0.9.exe` | 194.45 MB | `5BA98FD34750A427385259C8E9C9C6DAA9BB89539E232E3354C03E982B19305A` |
-| `build/canmv-ide-windows-4.0.9-installer-archive.7z` | 162.68 MB | `C10556528A871B7C055A565534EFE87E5DAC0A918D480632E27B6EA5F3C96E7D` |
-| `build/lib/qtcreator/plugins/libOpenMV.dll` (also in `build/install`) | 5.54 MB | `6E633326CE010ECB1A71A5295B9F747890D6C77E1F617770C417AEB78A82A1FF` |
+| `build/canmv-ide-windows-4.0.9.exe` | `194.48` MB | `B56A59E233350E957364EB3D4F727E84E4AB970C7360F6293DB7B03E33567971` |
+| `build/canmv-ide-windows-4.0.9-installer-archive.7z` | `162.71` MB | `A8C03B8C6F23545D83EB866BF4B0886911B8BB26D09645090F82E726A6EB7595` |
+| `build/lib/qtcreator/plugins/libOpenMV.dll` (also in `build/install`) | `5.58` MB | `75E03E63172810ED20D2BE3F91514AC381E2CD045599F98B28C2A51D55B72060` |
 
 Smoke test (no board): `build\install\bin\canmvide.exe -list_ports` with a
-minimal PATH (`C:\Windows\System32;C:\Windows`) — exit 0, empty stdout/stderr;
-confirms the installed executable, Qt DLLs and OpenMV plugin load and the
-`-list_ports` path exits cleanly. No GUI interaction, connection, preview,
-flashing or hardware behavior is claimed by this smoke test.
+minimal PATH (`C:\Windows\System32;C:\Windows`) — exit 0, empty stdout/stderr.
+No GUI interaction, connection, preview, flashing or hardware behavior is
+claimed by this smoke test.
 
-Lint and offline tests (logs in `build/lint/`; details in `docs/fix-report.md`):
+Verification (logs in `build/lint/`; details in `docs/fix-report.md`):
 
-- `python scripts/lint.py --only cpp` (12 changed C++ files, cold cache):
-  **PASS**, 0 error / 0 warning, 16 performance advisories (not gated).
-- `python scripts/verify.py`: **PASS** — Python ruff 0 errors (6 files),
-  YAML/JSON workflow files OK, 45/45 offline model tests, 2.2 s warm run.
-- Baseline probe against `47e7d55` reproduces exactly the S01
-  `uninitMemberVar` warning (1 warning, expected FAIL), proving the gate and
-  suppressions detect the original defect.
-- Baseline `SKIP_PCH` change removes the 3 upstream `QtCreatorPchGui` warnings,
-  so the post-fix build reaches 0 warning / 0 error.
+- `python scripts\verify.py`: **PASS** —
+  - lint: Python ruff 0 errors (7 files); YAML/JSON OK; cppcheck 14 changed C++
+    files, **0 error / 0 warning**, 19 performance advisories (not gated; not
+    cleaned per instruction, no new suppression);
+  - Python reference model: 45/45 (model only; **not production C++**; its drain
+    assumptions predate R3);
+  - production C++ Qt Tests (`tests/cpp`): **13/13** (real transport/IO/decoder
+    + `OpenMVShutdownGate` driven via fake transports; no hardware).
+- Repair-before/after evidence: `build/r1-test-prefix.log` (R1 starvation
+  reproduced before fix), `build/r3-test-prefix.log` (R3 late-tail test fails
+  against R2 serial code), then `build/r1-test-pass.log`, `build/r2-test.log`,
+  `build/r3-test.log`, `build/r4-test.log`, `build/lint/cpp-tests.log`.
+- Baseline probe against `47e7d55` still reproduces exactly the S01
+  `uninitMemberVar` warning (1 warning, expected FAIL) and the 3 reviewed
+  suppressions do not hide it.
+- `SKIP_PCH` on the app target removed the 3 upstream `QtCreatorPchGui`
+  warnings; the candidate build reaches 0 warning / 0 error.
+
+**Explicitly not claimed**: shutdown has no hard upper bound
+(`OpenMVShutdownGate` waits for actual thread exit and shows a notice after
+1.5s); serial `overallTimer` is a read-phase timeout, not an end-to-end
+transaction deadline; start/stop remain synchronous control flow with bounded
+wait helpers, not a complete asynchronous state machine. Remaining nested-event-
+loop reentrancy risks are documented in `docs/fix-report.md` §5/§8.
 
 Still **not run / BLOCKED**: real-board connect/preview/stop/disconnect/exit
-tests, I/O integrity and reconnect stress, bootloader/DFU/firmware/registration
-flows, T02 new VS Code plugin evaluation, CI runs on GitHub, macOS/Linux builds,
-installer silent-install test and code signing. See `docs/fix-report.md` for the
-full list, residual risks and rollback.
+tests, I/O integrity and reconnect stress, firmware validation of the 0x8D
+marker, bootloader/DFU/firmware/registration flows, T02 migration (route/scope
+choice; official VS Code extension is available), CI runs on GitHub,
+macOS/Linux builds, installer silent-install test, code signing and full GUI
+shutdown. See `docs/fix-report.md` for the full list, residual risks and
+rollback.

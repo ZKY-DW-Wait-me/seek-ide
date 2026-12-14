@@ -1094,6 +1094,105 @@ private slots:
         QCOMPARE(version.result.m_data, script->version);
         QVERIFY(port.shutdownThread(1000));
     }
+
+    // N1: firmware that never answers QUERY_STATUS (0x8D) must not be silently
+    // treated as synchronized on a plain reopen. The error must explain that
+    // reconnect/power-cycle alone is not proof; only an explicit, operator-
+    // confirmed legacy recovery may open an unverified session, and the state
+    // is re-required after the next written-then-closed failure. Arming never
+    // bypasses a marker probe when the marker is actually answered.
+    void unsupportedMarkerRequiresExplicitLegacyRecovery()
+    {
+        std::shared_ptr<CancelScript> script = std::make_shared<CancelScript>();
+        script->version = QByteArray::fromHex("5102030405060708090a0b0c");
+        script->magic = QByteArray::fromHex("aabbeeff");
+        script->answerSync.store(false, std::memory_order_release);
+        script->answerFw.store(false, std::memory_order_release);
+
+        std::shared_ptr<FakeSerialDevicePlan> plan = makeCancelPlan(script);
+        OpenMVPluginSerialPort port(150, -1, Q_NULLPTR,
+                                    [plan](const QString &name, QObject *parent) {
+                                        return new FakeSerialDevice(plan, name, parent);
+                                    });
+
+        // No recovery can be armed when no resynchronization is required.
+        QVERIFY(!port.syncRecoveryRequired());
+        QVERIFY(!port.armLegacyRecoveryForUnverifiedSession(true));
+
+        QString openError;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &openError, 5000), qPrintable(openError));
+
+        // Empty response timeout: command was written, port closes, sync is required.
+        const PortCommandResult timedOut = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(fwVersionRequest(), FW_VERSION_RESPONSE_LEN, 0, 0),
+            3000);
+        QVERIFY(timedOut.gotResult);
+        QVERIFY(!timedOut.result.m_ok);
+        QCOMPARE(timedOut.result.m_status, OpenMVPluginSerialPortResultStatus::TimedOut);
+        QVERIFY(port.syncRecoveryRequired());
+
+        // Plain reopen with no marker and no explicit recovery is rejected with
+        // an honest prompt: reconnect/power-cycle alone is not proof.
+        QString reopenError;
+        QVERIFY2(!openFakePort(port, QStringLiteral("fake"), &reopenError, 6000),
+                 "reopen on marker-less firmware was accepted without explicit recovery");
+        QVERIFY(!reopenError.isEmpty());
+        QVERIFY2(reopenError.contains(QStringLiteral("QUERY_STATUS")), qPrintable(reopenError));
+        QVERIFY2(reopenError.contains(QStringLiteral("cannot prove")), qPrintable(reopenError));
+        QVERIFY2(!reopenError.contains(QStringLiteral("Reconnect or power-cycle the device.")), qPrintable(reopenError));
+        QVERIFY(port.syncRecoveryRequired());
+
+        // Explicit confirmation is mandatory; false must not arm anything.
+        QVERIFY(!port.armLegacyRecoveryForUnverifiedSession(false));
+        QVERIFY(port.syncRecoveryRequired());
+        QVERIFY(!port.lastOpenUsedLegacyRecovery());
+
+        // Explicit operator-confirmed recovery: open still probes QUERY_STATUS
+        // first, then falls back to the unverified legacy session.
+        QVERIFY(port.armLegacyRecoveryForUnverifiedSession(true));
+        QString legacyOpenError;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &legacyOpenError, 6000), qPrintable(legacyOpenError));
+        QVERIFY(port.lastOpenUsedLegacyRecovery());
+        QVERIFY(!port.syncRecoveryRequired());
+        QCOMPARE(script->queryStatusCount.load(std::memory_order_acquire) >= 2, true);
+
+        // A subsequent written-then-closed failure requires sync again; the
+        // previous arming is consumed and a plain reopen is rejected again.
+        const PortCommandResult secondTimeout = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(fwVersionRequest(), FW_VERSION_RESPONSE_LEN, 0, 0),
+            3000);
+        QVERIFY(secondTimeout.gotResult);
+        QVERIFY(!secondTimeout.result.m_ok);
+        QVERIFY(port.syncRecoveryRequired());
+
+        QString secondReopenError;
+        QVERIFY2(!openFakePort(port, QStringLiteral("fake"), &secondReopenError, 6000),
+                 "plain reopen after a second desync was accepted; arming was not single-use");
+        QVERIFY(port.syncRecoveryRequired());
+
+        // If the marker IS answered, arming must not skip it: open succeeds via
+        // the verified marker path and is not reported as legacy recovery.
+        script->answerSync.store(true, std::memory_order_release);
+        script->answerFw.store(true, std::memory_order_release);
+        const int queriesBefore = script->queryStatusCount.load(std::memory_order_acquire);
+        QVERIFY(port.armLegacyRecoveryForUnverifiedSession(true));
+        QString markerOpenError;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &markerOpenError, 6000), qPrintable(markerOpenError));
+        QVERIFY(!port.lastOpenUsedLegacyRecovery());
+        QVERIFY(!port.syncRecoveryRequired());
+        QVERIFY(script->queryStatusCount.load(std::memory_order_acquire) > queriesBefore);
+
+        const PortCommandResult version = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(fwVersionRequest(), FW_VERSION_RESPONSE_LEN, 0, 0),
+            3000);
+        QVERIFY(version.gotResult);
+        QVERIFY(version.result.m_ok);
+        QCOMPARE(version.result.m_data, script->version);
+        QVERIFY(port.shutdownThread(1000));
+    }
 };
 
 QTEST_MAIN(TestOpenMVProduction)

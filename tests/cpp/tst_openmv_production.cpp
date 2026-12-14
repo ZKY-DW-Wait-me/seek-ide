@@ -1,6 +1,9 @@
 #include "fakes/fakeiotransport.h"
+#include "fakes/fakeserialdevice.h"
 
 #include "openmvpluginio.h"
+#include "openmvpluginserialport.h"
+#include "openmvpluginshutdown.h"
 
 #include <QBuffer>
 #include <QColor>
@@ -8,9 +11,11 @@
 #include <QImage>
 #include <QPixmap>
 #include <QSignalSpy>
+#include <QThread>
 #include <QTimer>
 #include <QtTest>
 
+#include <atomic>
 #include <memory>
 
 using namespace OpenMV::Internal;
@@ -275,6 +280,167 @@ private slots:
         QTest::qWait(150);
 
         QCOMPARE(displayedFrames, QList<int>({1}));
+    }
+
+    // R2: the gate must never report completion while a worker thread is still
+    // executing; it emits a wait notice after the soft delay and keeps waiting.
+    void shutdownGateWaitsForUncooperativeWorker()
+    {
+        std::atomic_bool release{false};
+        QThread *worker = QThread::create([&release] {
+            while(!release.load(std::memory_order_acquire))
+            {
+                QThread::msleep(5);
+            }
+        });
+        QVERIFY(worker);
+        worker->start();
+        QVERIFY(worker->isRunning());
+
+        OpenMVShutdownGate gate;
+        QSignalSpy stoppedSpy(&gate, &OpenMVShutdownGate::allStopped);
+        QSignalSpy noticeSpy(&gate, &OpenMVShutdownGate::waitNotice);
+        gate.setPollIntervalMs(10);
+        gate.setNoticeDelayMs(50);
+        gate.setWorkers(QList<OpenMVShutdownGate::Worker>{
+            OpenMVShutdownGate::Worker{QStringLiteral("stuck-worker"),
+                                       [] {},
+                                       [worker] { return worker->isRunning(); }},
+        });
+        gate.start();
+
+        // Completion is always asynchronous and never emitted inside start().
+        QCOMPARE(stoppedSpy.count(), 0);
+
+        QTRY_COMPARE_WITH_TIMEOUT(noticeSpy.count(), 1, 3000);
+        QTest::qWait(100);
+        QCOMPARE(stoppedSpy.count(), 0);
+        QVERIFY(worker->isRunning());
+        QVERIFY(!gate.isFinished());
+        QVERIFY(!gate.allWorkersStopped());
+
+        release.store(true, std::memory_order_release);
+        QTRY_COMPARE_WITH_TIMEOUT(stoppedSpy.count(), 1, 3000);
+        QVERIFY(gate.isFinished());
+        QVERIFY(!worker->isRunning());
+        QVERIFY(worker->wait(1000));
+        delete worker;
+
+        QTest::qWait(50);
+        QCOMPARE(stoppedSpy.count(), 1);
+    }
+
+    void shutdownGateCompletesAsynchronouslyWhenIdle()
+    {
+        OpenMVShutdownGate gate;
+        QSignalSpy stoppedSpy(&gate, &OpenMVShutdownGate::allStopped);
+        QSignalSpy noticeSpy(&gate, &OpenMVShutdownGate::waitNotice);
+        gate.setPollIntervalMs(10);
+        gate.setNoticeDelayMs(0);
+        gate.setWorkers(QList<OpenMVShutdownGate::Worker>{
+            OpenMVShutdownGate::Worker{QStringLiteral("idle-worker"), [] {}, [] { return false; }},
+        });
+        gate.start();
+
+        QCOMPARE(stoppedSpy.count(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(stoppedSpy.count(), 1, 2000);
+        QCOMPARE(noticeSpy.count(), 0);
+        QVERIFY(gate.isFinished());
+        QVERIFY(gate.allWorkersStopped());
+    }
+
+    // R2: production serial worker over budget. shutdownThread() returns false
+    // while the worker is still in a blocking open; the plugin-level gate must
+    // keep waiting until the real thread exits before allowing shutdown to
+    // complete. The fake device is the code-in-module worker sentinel.
+    void overBudgetSerialWorkerDefersShutdownUntilThreadStops()
+    {
+        std::shared_ptr<FakeSerialDevicePlan> plan = std::make_shared<FakeSerialDevicePlan>();
+        plan->openDelayMs = 400;
+
+        OpenMVPluginSerialPort port(-1, -1, Q_NULLPTR,
+                                    [plan](const QString &name, QObject *parent) {
+                                        return new FakeSerialDevice(plan, name, parent);
+                                    });
+
+        port.open(QStringLiteral("fake"));
+        QTRY_VERIFY_WITH_TIMEOUT(plan->openCount.load(std::memory_order_acquire) > 0, 2000);
+
+        QVERIFY2(!port.shutdownThread(50), "worker unexpectedly stopped while blocked in open()");
+        QVERIFY(port.isWorkerRunning());
+        QCOMPARE(plan->destroyCount.load(std::memory_order_acquire), 0);
+
+        OpenMVShutdownGate gate;
+        QSignalSpy stoppedSpy(&gate, &OpenMVShutdownGate::allStopped);
+        QSignalSpy noticeSpy(&gate, &OpenMVShutdownGate::waitNotice);
+        gate.setPollIntervalMs(10);
+        gate.setNoticeDelayMs(50);
+        gate.setWorkers(QList<OpenMVShutdownGate::Worker>{
+            OpenMVShutdownGate::Worker{QStringLiteral("serial transport"),
+                                       [&port] { port.requestShutdown(); },
+                                       [&port] { return port.isWorkerRunning(); }},
+        });
+        gate.start();
+
+        QTRY_COMPARE_WITH_TIMEOUT(noticeSpy.count(), 1, 2000);
+        QCOMPARE(stoppedSpy.count(), 0);
+        QVERIFY(port.isWorkerRunning());
+        QVERIFY(!gate.isFinished());
+
+        QTRY_COMPARE_WITH_TIMEOUT(stoppedSpy.count(), 1, 4000);
+        QVERIFY(!port.isWorkerRunning());
+        QVERIFY(plan->destroyCount.load(std::memory_order_acquire) >= 1);
+        QVERIFY(port.shutdownThread(1000));
+    }
+
+    // R2: production decoder worker over budget. A slow decode keeps the worker
+    // thread inside plugin code past the wait budget; the gate must defer
+    // completion until the decode returns and the thread exits.
+    void overBudgetDecoderDefersShutdownUntilThreadStops()
+    {
+        std::shared_ptr<FrameFeedState> state = std::make_shared<FrameFeedState>();
+        const QByteArray png = makePng(colorForFrame(0));
+        QVERIFY(!png.isEmpty());
+        state->frames.append(png);
+
+        FakeIoTransport transport;
+        installFrameFeed(transport, state);
+
+        OpenMVFrameDecoder::setTestDecodeDelayMs(400);
+        OpenMVPluginIO io(&transport);
+
+        io.frameSizeDump();
+        QTRY_VERIFY_WITH_TIMEOUT(io.isDecodeInFlight() && io.isDecoderRunning(), 3000);
+
+        // isDecodeInFlight() becomes true when the request is dispatched; give
+        // the decoder thread time to actually enter the slow decode before
+        // asserting that the shutdown wait budget cannot reap it early.
+        QTest::qWait(100);
+        QVERIFY(io.isDecoderRunning());
+
+        QVERIFY2(!io.shutdownDecoder(50), "decoder unexpectedly stopped while a slow decode was running");
+        QVERIFY(io.isDecoderRunning());
+
+        OpenMVShutdownGate gate;
+        QSignalSpy stoppedSpy(&gate, &OpenMVShutdownGate::allStopped);
+        QSignalSpy noticeSpy(&gate, &OpenMVShutdownGate::waitNotice);
+        gate.setPollIntervalMs(10);
+        gate.setNoticeDelayMs(50);
+        gate.setWorkers(QList<OpenMVShutdownGate::Worker>{
+            OpenMVShutdownGate::Worker{QStringLiteral("frame decoder"),
+                                       [&io] { io.requestDecoderShutdown(); },
+                                       [&io] { return io.isDecoderRunning(); }},
+        });
+        gate.start();
+
+        QTRY_COMPARE_WITH_TIMEOUT(noticeSpy.count(), 1, 2000);
+        QCOMPARE(stoppedSpy.count(), 0);
+        QVERIFY(io.isDecoderRunning());
+        QVERIFY(!gate.isFinished());
+
+        QTRY_COMPARE_WITH_TIMEOUT(stoppedSpy.count(), 1, 4000);
+        QVERIFY(!io.isDecoderRunning());
+        QVERIFY(io.shutdownDecoder(1000));
     }
 };
 

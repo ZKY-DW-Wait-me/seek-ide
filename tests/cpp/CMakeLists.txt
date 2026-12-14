@@ -17,6 +17,8 @@ add_library(openmv_production STATIC
     "${OPENMV_SRC_DIR}/openmvpluginserialport.h"
     "${OPENMV_SRC_DIR}/openmvpluginio.cpp"
     "${OPENMV_SRC_DIR}/openmvpluginio.h"
+    "${OPENMV_SRC_DIR}/openmvpluginshutdown.cpp"
+    "${OPENMV_SRC_DIR}/openmvpluginshutdown.h"
     "${OPENMV_SRC_DIR}/tools/myqserialportinfo.cpp"
     "${OPENMV_SRC_DIR}/tools/myqserialportinfo.h"
 )
@@ -38,6 +40,8 @@ add_executable(tst_openmv_production
     tst_openmv_production.cpp
     fakes/fakeiotransport.cpp
     fakes/fakeiotransport.h
+    fakes/fakeserialdevice.cpp
+    fakes/fakeserialdevice.h
 )
 target_link_libraries(tst_openmv_production PRIVATE
     openmv_production

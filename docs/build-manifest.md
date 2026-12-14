@@ -460,10 +460,10 @@ License-related observations / gaps:
   camera registration; see §7.3.
 - **Protocol/timeout/frame-assembly tests:** covered offline by (a) the
   pure-Python reference model in `tests/` (45 cases; model only, not production
-  C++) and (b) the production C++ Qt Test target in `tests/cpp/` (14 functional
-  tests; QtTest Totals 16 including init/cleanup; compiles real
-  transport/IO/decoder/shutdown gate with fake devices, no hardware). Zero
-  findings there does not replace hardware acceptance.
+  C++) and (b) the production C++ Qt Test target in `tests/cpp/` (17 functional
+  tests; QtTest Totals 19 including init/cleanup; compiles real
+  transport/IO/decoder/shutdown gate/connect open flow with fake devices, no
+  hardware). Zero findings there does not replace hardware acceptance.
 
 ### 7.3 BLOCKED items (no hardware)
 
@@ -515,14 +515,15 @@ build disables firmware update/recovery and camera registration (see §3.5).
 3. **Offline protocol/unit tests and static checks:**
    - `python scripts\verify.py` — lint (ruff + cppcheck), pure-Python reference
      model (`tests/run_tests.py`, 45 cases), and the production C++ Qt Test
-     target (`tests/cpp`, 14 functional tests / QtTest Totals 16;
+     target (`tests/cpp`, 17 functional tests / QtTest Totals 19;
      `--skip-cpp-tests` if no Qt toolchain).
    - `python scripts\cpp_tests.py` builds `tests/cpp` and runs it with
      `QT_QPA_PLATFORM=offscreen`; it requires **this run's**
      `build/tests-cpp/qt-test-results.txt`, verifies the `Totals:` line and that
-     all 14 key tests + `initTestCase`/`cleanupTestCase` actually PASS, and
-     FAILs on missing/unparseable results or missing key tests (N2). Log:
-     `build/lint/cpp-tests.log`; negative checks: `build/n2-neg-*.log`.
+     all 17 key tests + `initTestCase`/`cleanupTestCase` actually PASS, and
+     FAILs on missing/unparseable results or missing key tests (N2 logic; key
+     list follows N1 follow-up tests). Log: `build/lint/cpp-tests.log`; negative
+     checks: `build/n2-neg-*.log`.
    - C++ tests compile the production transport/IO/decoder/shutdown-gate sources
      and use fake byte/signal transports to cover R1 display starvation, R2
      over-budget worker shutdown, R3 protocol-marker resync (including a late
@@ -548,7 +549,7 @@ its output/log is retained. Items without hardware or a run log are
    by `SKIP_PCH` on the app target — and 9 OpenMV plugin warnings cleared by the
    follow-up fixes). The R1–R4 rebuild and installer completed with exit 0 and
    `0` warning / `0` error lines in
-   `canmv_ide/build/make-final-n1.log`; artifacts, checksums and test
+   `canmv_ide/build/make-final-n1c.log`; artifacts, checksums and test
    evidence are in §10 and `docs/fix-report.md`. This is a **candidate build**,
    not a stable release; actual UI and hardware acceptance remains **BLOCKED**
    (no board/firmware in this environment).
@@ -593,8 +594,11 @@ Commits (independent per review item; details in `docs/fix-report.md`):
 | R4 production C++ Qt Tests | — | `89fa9c98` |
 | R5 docs + candidate build | — | `adcd2ed`、`a5b9792` |
 | N1 marker-unsupported legacy recovery | `52764f76` | `e5d3de2` |
+| N1 follow-up 1: per-attempt open result binding | `05bdb8db` | `d0098cd` |
+| N1 follow-up 2: probe reason + one-shot authorization | `0ac97ce3` | `64d0c81` |
+| N1 lint: open-flow member initializers | `5fb5da74` | `c643add` |
 | N2 strict QtTest result-file verification | — | `75bb5ec` |
-| N1/N2 docs + final candidate build | — | commit containing this section |
+| N1 follow-up/N2 docs + final candidate build | — | commit containing this section |
 
 Command (run from `canmv_ide/` with default environment; toolchain auto-detected):
 
@@ -602,15 +606,15 @@ Command (run from `canmv_ide/` with default environment; toolchain auto-detected
 python make.py --no-sign-application --no-sign-installer
 ```
 
-Result: **exit 0**; full log `build/make-final-n1.log`
-(1465 lines, 0 `warning:` lines, 0 `error:` lines). The build tree was installed to
+Result: **exit 0**; full log `build/make-final-n1c.log`
+(1469 lines, 0 `warning:` lines, 0 `error:` lines). The build tree was installed to
 `build/install` (Qt runtime deployed), archived and packaged with IFW.
 
 | Artifact | Size | SHA-256 |
 |---|---:|---|
-| `build/canmv-ide-windows-4.0.9.exe` | `194.48` MB | `71405BB3C1AAE7C452EA304CCF1F6C2B505725F08F1CD1E240800EDD908C31CF` |
-| `build/canmv-ide-windows-4.0.9-installer-archive.7z` | `162.71` MB | `398299E9BBCF0D0C577DFB4669836CAD032BE7513E5B27FBB6E35E58C43BFFF1` |
-| `build/lib/qtcreator/plugins/libOpenMV.dll` (also in `build/install`) | `5.59` MB | `AB03452FEE52710980B4699EFF276D2F47C81FD653EB1026F1547AD44B52EB89` |
+| `build/canmv-ide-windows-4.0.9.exe` | `194.47` MB | `5281FF7B36E2157A511B412D90A61C0115C0299BD0B1EDF8E838937194E7B80C` |
+| `build/canmv-ide-windows-4.0.9-installer-archive.7z` | `162.70` MB | `889DBC66A485F609C4C0A02CBB841F7A21338C88D9E4FDCF254B4B60B48DEE73` |
+| `build/lib/qtcreator/plugins/libOpenMV.dll` (also in `build/install`) | `5.60` MB | `6E4291FB5CC3F1A56BF7E33831C89784836D7084EA97565BE43A4D5996610115` |
 
 Smoke test (no board): `build\install\bin\canmvide.exe -list_ports` with a
 minimal PATH (`C:\Windows\System32;C:\Windows`) — exit 0, empty stdout/stderr.
@@ -620,29 +624,39 @@ claimed by this smoke test.
 Verification (logs in `build/lint/`; details in `docs/fix-report.md`):
 
 - `python scripts\verify.py`: **PASS** —
-  - lint: Python ruff 0 errors (7 files); YAML/JSON OK; cppcheck 14 changed C++
-    files, **0 error / 0 warning**, 19 performance advisories (not gated; not
+  - lint: Python ruff 0 errors (7 files); YAML/JSON OK; cppcheck 16 changed C++
+    files, **0 error / 0 warning**, 20 performance advisories (not gated; not
     cleaned per instruction, no new suppression);
   - Python reference model: 45/45 (model only; **not production C++**; its drain
     assumptions predate R3);
-  - production C++ Qt Tests (`tests/cpp`): **14 functional tests pass**
-    (QtTest `Totals: 16 passed, 0 failed` incl. init/cleanup; real
-    transport/IO/decoder + `OpenMVShutdownGate` driven via fake transports; no
-    hardware). N2 strict runner requires this run's result file; negative cases
-    (unknown filter, no result file, garbage result, missing key tests) all FAIL
-    (`build/n2-neg-*.log`).
+  - production C++ Qt Tests (`tests/cpp`): **17 functional tests pass**
+    (QtTest `Totals: 19 passed, 0 failed` incl. init/cleanup; real
+    transport/IO/decoder + `OpenMVShutdownGate` + `OpenMVConnectOpenFlow` driven
+    via fake transports; no hardware). N2 strict runner requires this run's
+    result file; negative cases (unknown filter, no result file, garbage result,
+    missing key tests) all FAIL (`build/n2-neg-*.log`).
 - N1: unsupported-marker recovery is explicit and unverified: plain reopen keeps
   failing and retains `syncRequired`; the Connect dialog requires the operator to
   confirm a board power-cycle before arming one unverified legacy session;
-  arming still probes `QUERY_STATUS` first, is single-use and re-required after
-  the next written-then-closed failure (`build/n1-test.log`).
+  arming still probes `QUERY_STATUS` first, is consumed at the start of each
+  `open()`, and is re-required after the next written-then-closed failure
+  (`build/n1-test.log`).
+- N1 follow-up: every connect open attempt owns its `openResult` binding; a
+  phase-1 failure after recovery confirmation returns `Failed` with the original
+  error and does not enter the handshake (`connectOpenFlowSecondPhaseFailurePreservesError`,
+  `build/n1a-runner.log`). Probe failures are classified: only `NoMarker` with
+  the port open, not cancelled and below the discard limit may use armed legacy
+  recovery; write failure, transport loss and cancellation fail and consume the
+  authorization (`armedLegacyRecoveryProbeWriteFailureDoesNotOpen`,
+  `armedLegacyRecoveryCancelDuringProbeDoesNotOpen`, `build/n1b-runner.log`).
 - Repair-before/after evidence: `build/r1-test-prefix.log` (R1 starvation
   reproduced before fix), `build/r3-test-prefix.log` (R3 late-tail test fails
   against R2 serial code), `build/r3b-test-prefix.log` (R3 follow-up empty-
   timeout/learn-MTU tests fail against the first R3 code), then
   `build/r1-test-pass.log`, `build/r2-test.log`, `build/r3-test.log`,
   `build/r3b-test.log`, `build/r4-test.log`, `build/n1-test.log`,
-  `build/n2-runner-pass.log`, `build/lint/cpp-tests.log`.
+  `build/n1a-runner.log`, `build/n1b-runner.log`, `build/n2-runner-pass.log`,
+  `build/lint/cpp-tests.log`.
 - Baseline probe against `47e7d55` still reproduces exactly the S01
   `uninitMemberVar` warning (1 warning, expected FAIL) and the 3 reviewed
   suppressions do not hide it.
@@ -653,7 +667,14 @@ Verification (logs in `build/lint/`; details in `docs/fix-report.md`):
 (`OpenMVShutdownGate` waits for actual thread exit and shows a notice after
 1.5s); serial `overallTimer` is a read-phase timeout, not an end-to-end
 transaction deadline; start/stop remain synchronous control flow with bounded
-wait helpers, not a complete asynchronous state machine. Remaining nested-event-
+wait helpers, not a complete asynchronous state machine. Legacy recovery for
+firmware without `QUERY_STATUS` is explicitly **unverified**; reconnect or
+power-cycle alone is not treated as proof, the one-shot authorization is
+consumed at the start of each `open()`, and only a `NoMarker` probe with the
+port still open and not cancelled may fall back; probe write failure, transport
+loss and cancellation return failure. The connect control flow is tested via
+`OpenMVConnectOpenFlow` + fake devices; actual dialog clicks and real USB
+driver failures remain for GUI/real-board acceptance. Remaining nested-event-
 loop reentrancy risks are documented in `docs/fix-report.md` §5/§8.
 
 Still **not run / BLOCKED**: real-board connect/preview/stop/disconnect/exit

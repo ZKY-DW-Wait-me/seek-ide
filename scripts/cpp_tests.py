@@ -48,6 +48,9 @@ EXPECTED_FUNCTIONAL_TESTS = (
     "connectOpenFlowSecondPhaseFailurePreservesError",
     "armedLegacyRecoveryProbeWriteFailureDoesNotOpen",
     "armedLegacyRecoveryCancelDuringProbeDoesNotOpen",
+    "lateOpenSuccessAfterAttemptTimeoutDoesNotRetryOrReopen",
+    "lateOpenFailureRetriesOnlyAfterFirstCompletes",
+    "openBeyondSettleWindowFailsWithoutQueuingOrStaleReopen",
 )
 
 

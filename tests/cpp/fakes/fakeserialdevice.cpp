@@ -44,7 +44,23 @@ bool FakeSerialDevice::open(QIODevice::OpenMode)
             QThread::msleep(static_cast<unsigned long>(m_plan->openDelayMs));
         }
 
-        return !m_plan->failOpen.load(std::memory_order_acquire);
+        if(m_plan->failOpen.load(std::memory_order_acquire))
+        {
+            return false;
+        }
+
+        int remainingFailures = m_plan->failNextOpenAttempts.load(std::memory_order_acquire);
+
+        while(remainingFailures > 0)
+        {
+            if(m_plan->failNextOpenAttempts.compare_exchange_weak(remainingFailures, remainingFailures - 1,
+                                                                   std::memory_order_acq_rel))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     return false;

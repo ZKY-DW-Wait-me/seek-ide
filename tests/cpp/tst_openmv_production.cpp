@@ -1422,6 +1422,183 @@ private slots:
 
         QVERIFY(port.shutdownThread(1000));
     }
+
+    // N1 follow-up (issue 3): the first open exceeds the wait budget and only
+    // completes later with success. The flow must not retry while that open is
+    // still in flight; it must accept only this request's late result, must not
+    // report success before the open actually finished, and must leave no
+    // queued reopen behind after handshaking could begin.
+    void lateOpenSuccessAfterAttemptTimeoutDoesNotRetryOrReopen()
+    {
+        std::shared_ptr<FakeSerialDevicePlan> plan = std::make_shared<FakeSerialDevicePlan>();
+        plan->openDelayMs = 350;
+
+        std::atomic<int> writeCount{0};
+        plan->onWrite = [&writeCount](const QByteArray &, FakeSerialDevice &) {
+            writeCount.fetch_add(1, std::memory_order_acq_rel);
+        };
+
+        OpenMVPluginSerialPort port(-1, -1, Q_NULLPTR,
+                                    [plan](const QString &name, QObject *parent) {
+                                        return new FakeSerialDevice(plan, name, parent);
+                                    });
+
+        int confirmCount = 0;
+        OpenMVConnectOpenFlow::Callbacks callbacks;
+        callbacks.isShuttingDown = []() { return false; };
+        callbacks.isProgressCanceled = []() { return false; };
+        callbacks.isNonRetryableError = [](const QString &) { return false; };
+        callbacks.confirmLegacyRecovery = [&confirmCount](const QString &) {
+            ++confirmCount;
+            return false;
+        };
+
+        OpenMVConnectOpenFlow flow(&port, QStringLiteral("fake"), 120, 3000, 3,
+                                   QStringLiteral("Timed out while opening the serial port."), 2000);
+        flow.setCallbacks(callbacks);
+
+        QElapsedTimer elapsed;
+        elapsed.start();
+        const OpenMVConnectOpenFlow::Result result = flow.run();
+        const qint64 flowMs = elapsed.elapsed();
+
+        // The first (and only) open took ~350ms while the wait budget was 120ms.
+        // Success must only be reported after that late result arrived.
+        QCOMPARE(result.outcome, OpenMVConnectOpenFlow::Outcome::NormalOpen);
+        QVERIFY(result.error.isEmpty());
+        QVERIFY2(flowMs >= 320, qPrintable(QStringLiteral("flow returned at %1ms, before the delayed open completed").arg(flowMs)));
+        QCOMPARE(confirmCount, 0);
+        QCOMPARE(plan->openCount.load(std::memory_order_acquire), 1);
+        QCOMPARE(writeCount.load(std::memory_order_acquire), 0);
+
+        // Give any accidentally queued retry/reopen time to execute; none may.
+        QTest::qWait(250);
+        QCOMPARE(plan->openCount.load(std::memory_order_acquire), 1);
+        QCOMPARE(writeCount.load(std::memory_order_acquire), 0);
+
+        QVERIFY(port.shutdownThread(1000));
+    }
+
+    // N1 follow-up (issue 3): the first open exceeds the wait budget and later
+    // reports failure. Retry is allowed only after that in-flight operation has
+    // finished; the second (successful) open is a distinct request, and no
+    // third queued open or premature handshake may occur.
+    void lateOpenFailureRetriesOnlyAfterFirstCompletes()
+    {
+        std::shared_ptr<FakeSerialDevicePlan> plan = std::make_shared<FakeSerialDevicePlan>();
+        plan->openDelayMs = 300;
+        // One full production open attempt fails via its two transport-open
+        // fallback calls; the next attempt's first transport open succeeds.
+        plan->failNextOpenAttempts.store(2, std::memory_order_release);
+
+        std::atomic<int> writeCount{0};
+        plan->onWrite = [&writeCount](const QByteArray &, FakeSerialDevice &) {
+            writeCount.fetch_add(1, std::memory_order_acq_rel);
+        };
+
+        OpenMVPluginSerialPort port(-1, -1, Q_NULLPTR,
+                                    [plan](const QString &name, QObject *parent) {
+                                        return new FakeSerialDevice(plan, name, parent);
+                                    });
+
+        OpenMVConnectOpenFlow::Callbacks callbacks;
+        callbacks.isShuttingDown = []() { return false; };
+        callbacks.isProgressCanceled = []() { return false; };
+        callbacks.isNonRetryableError = [](const QString &) { return false; };
+        callbacks.confirmLegacyRecovery = [](const QString &) { return false; };
+
+        OpenMVConnectOpenFlow flow(&port, QStringLiteral("fake"), 120, 4000, 3,
+                                   QStringLiteral("Timed out while opening the serial port."), 2000);
+        flow.setCallbacks(callbacks);
+
+        QElapsedTimer elapsed;
+        elapsed.start();
+        const OpenMVConnectOpenFlow::Result result = flow.run();
+        const qint64 flowMs = elapsed.elapsed();
+
+        // Attempt 1: two 300ms transport opens then failure (~600ms).
+        // Attempt 2: one 300ms transport open then success (~900ms total).
+        QCOMPARE(result.outcome, OpenMVConnectOpenFlow::Outcome::NormalOpen);
+        QVERIFY(result.error.isEmpty());
+        QVERIFY2(flowMs >= 850, qPrintable(QStringLiteral("flow returned at %1ms, before both sequential attempts completed").arg(flowMs)));
+        QCOMPARE(plan->openCount.load(std::memory_order_acquire), 3);
+        QCOMPARE(writeCount.load(std::memory_order_acquire), 0);
+
+        QTest::qWait(250);
+        QCOMPARE(plan->openCount.load(std::memory_order_acquire), 3);
+        QCOMPARE(writeCount.load(std::memory_order_acquire), 0);
+
+        QVERIFY(port.shutdownThread(1000));
+    }
+
+    // N1 follow-up (issue 3): an open that outlives the wait + settle window is
+    // reported as failure WITHOUT queuing another open. A subsequent flow waits
+    // for that in-flight operation before opening again, so the stale result
+    // cannot be mistaken for the new request's result and nothing reopens the
+    // port after the new session is established.
+    void openBeyondSettleWindowFailsWithoutQueuingOrStaleReopen()
+    {
+        std::shared_ptr<FakeSerialDevicePlan> plan = std::make_shared<FakeSerialDevicePlan>();
+        plan->openDelayMs = 600;
+
+        std::atomic<int> writeCount{0};
+        plan->onWrite = [&writeCount](const QByteArray &, FakeSerialDevice &) {
+            writeCount.fetch_add(1, std::memory_order_acq_rel);
+        };
+
+        OpenMVPluginSerialPort port(-1, -1, Q_NULLPTR,
+                                    [plan](const QString &name, QObject *parent) {
+                                        return new FakeSerialDevice(plan, name, parent);
+                                    });
+
+        OpenMVConnectOpenFlow::Callbacks callbacks;
+        callbacks.isShuttingDown = []() { return false; };
+        callbacks.isProgressCanceled = []() { return false; };
+        callbacks.isNonRetryableError = [](const QString &) { return false; };
+        callbacks.confirmLegacyRecovery = [](const QString &) { return false; };
+
+        // Flow 1: wait budget 100ms + settle 100ms < 600ms open time.
+        {
+            OpenMVConnectOpenFlow flow(&port, QStringLiteral("fake"), 100, 2000, 3,
+                                       QStringLiteral("Timed out while opening the serial port."), 100);
+            flow.setCallbacks(callbacks);
+            const OpenMVConnectOpenFlow::Result result = flow.run();
+
+            QCOMPARE(result.outcome, OpenMVConnectOpenFlow::Outcome::Failed);
+            QVERIFY2(result.error.contains(QStringLiteral("still running")), qPrintable(result.error));
+            QVERIFY2(result.error.contains(QStringLiteral("No new open was queued")), qPrintable(result.error));
+            QCOMPARE(plan->openCount.load(std::memory_order_acquire), 1);
+            QCOMPARE(writeCount.load(std::memory_order_acquire), 0);
+            QVERIFY(port.isOpenInFlight());
+        }
+
+        // Flow 2 starts immediately while flow 1's open is still running.
+        // It must wait for it to finish, then issue its own request; the stale
+        // result (request 1) must not satisfy request 2, and no handshake happens
+        // before request 2's own result. Total: ~400ms wait + 600ms open.
+        {
+            OpenMVConnectOpenFlow flow(&port, QStringLiteral("fake"), 2000, 3000, 3,
+                                       QStringLiteral("Timed out while opening the serial port."), 2000);
+            flow.setCallbacks(callbacks);
+            QElapsedTimer elapsed;
+            elapsed.start();
+            const OpenMVConnectOpenFlow::Result result = flow.run();
+            const qint64 flowMs = elapsed.elapsed();
+
+            QCOMPARE(result.outcome, OpenMVConnectOpenFlow::Outcome::NormalOpen);
+            QVERIFY(result.error.isEmpty());
+            QVERIFY2(flowMs >= 850, qPrintable(QStringLiteral("second flow returned at %1ms, before waiting for the stale open and its own open").arg(flowMs)));
+            QCOMPARE(plan->openCount.load(std::memory_order_acquire), 2);
+            QCOMPARE(writeCount.load(std::memory_order_acquire), 0);
+        }
+
+        // No queued reopen may run after the second session is established.
+        QTest::qWait(300);
+        QCOMPARE(plan->openCount.load(std::memory_order_acquire), 2);
+        QCOMPARE(writeCount.load(std::memory_order_acquire), 0);
+
+        QVERIFY(port.shutdownThread(1000));
+    }
 };
 
 QTEST_MAIN(TestOpenMVProduction)

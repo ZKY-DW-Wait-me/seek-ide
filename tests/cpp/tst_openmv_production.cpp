@@ -1,6 +1,7 @@
 #include "fakes/fakeiotransport.h"
 #include "fakes/fakeserialdevice.h"
 
+#include "openmvconnectopenflow.h"
 #include "openmvpluginio.h"
 #include "openmvpluginserialport.h"
 #include "openmvpluginshutdown.h"
@@ -1191,6 +1192,96 @@ private slots:
         QVERIFY(version.gotResult);
         QVERIFY(version.result.m_ok);
         QCOMPARE(version.result.m_data, script->version);
+        QVERIFY(port.shutdownThread(1000));
+    }
+
+    // N1 follow-up (issue 1): the connect control flow must bind openResult for
+    // each attempt independently. Here phase 0 requires legacy recovery, the
+    // user confirms, and phase 1 explicitly fails to open. The original
+    // phase-1 error must be returned as Failed so connectClicked never treats
+    // the phase-1 attempt as a successful open or continues into the handshake.
+    void connectOpenFlowSecondPhaseFailurePreservesError()
+    {
+        std::shared_ptr<CancelScript> script = std::make_shared<CancelScript>();
+        script->version = QByteArray::fromHex("6102030405060708090a0b0c");
+        script->magic = QByteArray::fromHex("aabbeeff");
+        script->answerSync.store(false, std::memory_order_release);
+        script->answerFw.store(false, std::memory_order_release);
+
+        std::shared_ptr<FakeSerialDevicePlan> plan = makeCancelPlan(script);
+        OpenMVPluginSerialPort port(150, -1, Q_NULLPTR,
+                                    [plan](const QString &name, QObject *parent) {
+                                        return new FakeSerialDevice(plan, name, parent);
+                                    });
+
+        QString openError;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &openError, 5000), qPrintable(openError));
+
+        // Put the transport into syncRequired via a written command + empty timeout.
+        const PortCommandResult timedOut = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(fwVersionRequest(), FW_VERSION_RESPONSE_LEN, 0, 0),
+            3000);
+        QVERIFY(timedOut.gotResult);
+        QVERIFY(!timedOut.result.m_ok);
+        QVERIFY(port.syncRecoveryRequired());
+
+        const int openCountBefore = plan->openCount.load(std::memory_order_acquire);
+        const int fwCountBefore = script->fwVersionCount.load(std::memory_order_acquire);
+        int confirmCount = 0;
+        QString confirmError;
+
+        auto makeCallbacks = [&](bool confirmRecovery, bool failNextOpen) {
+            OpenMVConnectOpenFlow::Callbacks callbacks;
+            callbacks.isShuttingDown = []() { return false; };
+            callbacks.isProgressCanceled = []() { return false; };
+            callbacks.isNonRetryableError = [](const QString &) { return false; };
+            callbacks.confirmLegacyRecovery = [&, confirmRecovery, failNextOpen](const QString &error) {
+                ++confirmCount;
+                confirmError = error;
+
+                if(failNextOpen)
+                {
+                    plan->failOpen.store(true, std::memory_order_release);
+                }
+
+                return confirmRecovery;
+            };
+            return callbacks;
+        };
+
+        // Phase 0 fails with syncRequired; the operator declines recovery.
+        {
+            OpenMVConnectOpenFlow flow(&port, QStringLiteral("fake"), 2000, 3000, 3,
+                                       QStringLiteral("Timed out while opening the serial port."));
+            flow.setCallbacks(makeCallbacks(false, false));
+            const OpenMVConnectOpenFlow::Result result = flow.run();
+
+            QCOMPARE(result.outcome, OpenMVConnectOpenFlow::Outcome::CancelledByUser);
+            QVERIFY2(result.error.contains(QStringLiteral("QUERY_STATUS")), qPrintable(result.error));
+            QCOMPARE(confirmCount, 1);
+            QVERIFY(confirmError.contains(QStringLiteral("QUERY_STATUS")));
+            QVERIFY(plan->openCount.load(std::memory_order_acquire) > openCountBefore);
+            QCOMPARE(script->fwVersionCount.load(std::memory_order_acquire), fwCountBefore);
+        }
+
+        // Operator confirms; phase 2's explicit open failure must surface.
+        const int openCountBeforeSecondFlow = plan->openCount.load(std::memory_order_acquire);
+        {
+            OpenMVConnectOpenFlow flow(&port, QStringLiteral("fake"), 2000, 3000, 3,
+                                       QStringLiteral("Timed out while opening the serial port."));
+            flow.setCallbacks(makeCallbacks(true, true));
+            const OpenMVConnectOpenFlow::Result result = flow.run();
+
+            QCOMPARE(result.outcome, OpenMVConnectOpenFlow::Outcome::Failed);
+            QCOMPARE(result.error, QStringLiteral("fake transport error"));
+            QVERIFY(!result.error.isEmpty());
+            QCOMPARE(confirmCount, 2);
+            // Phase 0 opened once; phase 1 attempted to open again and failed.
+            QVERIFY(plan->openCount.load(std::memory_order_acquire) >= openCountBeforeSecondFlow + 2);
+            QCOMPARE(script->fwVersionCount.load(std::memory_order_acquire), fwCountBefore);
+        }
+
         QVERIFY(port.shutdownThread(1000));
     }
 };

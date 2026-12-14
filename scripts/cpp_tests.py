@@ -45,6 +45,7 @@ EXPECTED_FUNCTIONAL_TESTS = (
     "oversizedFrameChunkCountIsRejectedBeforeAnyDump",
     "cancelledCommandClosesPortAndNextOpenRequiresMarker",
     "unsupportedMarkerRequiresExplicitLegacyRecovery",
+    "connectOpenFlowSecondPhaseFailurePreservesError",
 )
 
 

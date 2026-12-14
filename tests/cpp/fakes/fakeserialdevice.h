@@ -26,7 +26,9 @@ struct FakeSerialDevicePlan
     // not observe cancellation. Used to prove the shutdown gate waits for the
     // thread instead of unloading plugin code.
     int openDelayMs = 0;
-    bool failOpen = false;
+    // Atomic so a test callback on the GUI thread can make the next open fail
+    // while the serial worker is between phases.
+    std::atomic<bool> failOpen{false};
 
     std::atomic<int> openCount{0};
     std::atomic<int> destroyCount{0};

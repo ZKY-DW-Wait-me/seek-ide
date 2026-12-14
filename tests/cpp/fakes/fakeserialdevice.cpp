@@ -44,7 +44,7 @@ bool FakeSerialDevice::open(QIODevice::OpenMode)
             QThread::msleep(static_cast<unsigned long>(m_plan->openDelayMs));
         }
 
-        return !m_plan->failOpen;
+        return !m_plan->failOpen.load(std::memory_order_acquire);
     }
 
     return false;

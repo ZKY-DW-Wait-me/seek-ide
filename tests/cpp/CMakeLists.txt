@@ -19,6 +19,8 @@ add_library(openmv_production STATIC
     "${OPENMV_SRC_DIR}/openmvpluginio.h"
     "${OPENMV_SRC_DIR}/openmvpluginshutdown.cpp"
     "${OPENMV_SRC_DIR}/openmvpluginshutdown.h"
+    "${OPENMV_SRC_DIR}/openmvconnectopenflow.cpp"
+    "${OPENMV_SRC_DIR}/openmvconnectopenflow.h"
     "${OPENMV_SRC_DIR}/tools/myqserialportinfo.cpp"
     "${OPENMV_SRC_DIR}/tools/myqserialportinfo.h"
 )

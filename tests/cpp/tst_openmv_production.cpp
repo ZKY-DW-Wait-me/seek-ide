@@ -8,6 +8,7 @@
 #include <QBuffer>
 #include <QColor>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QImage>
 #include <QPixmap>
 #include <QSignalSpy>
@@ -24,6 +25,9 @@ namespace {
 
 constexpr int kFrameWidth = 64;
 constexpr int kFrameHeight = 64;
+// Protocol constant from the official CanMV USBDBG description; kept local so
+// these tests are independent of whether the production header declares it.
+constexpr int kUsbdbgQueryStatus = 0x8D;
 
 QByteArray makePng(QRgb color)
 {
@@ -129,6 +133,136 @@ void installFrameFeed(FakeIoTransport &transport, const std::shared_ptr<FrameFee
             fake.respond(OpenMVPluginSerialPortCommandResult(false, QByteArray(), OpenMVPluginSerialPortResultStatus::Disconnected));
         }
     });
+}
+
+struct PortCommandResult
+{
+    OpenMVPluginSerialPortCommandResult result;
+    bool gotResult = false;
+    qint64 elapsedMs = 0;
+};
+
+PortCommandResult runPortCommand(OpenMVPluginSerialPort &port,
+                                 const OpenMVPluginSerialPortCommand &command,
+                                 int timeoutMs)
+{
+    PortCommandResult out;
+    QEventLoop loop;
+    QElapsedTimer timer;
+    timer.start();
+
+    const QMetaObject::Connection conn = QObject::connect(&port, &OpenMVPluginSerialPort::commandResult,
+                                                          &loop,
+                                                          [&](const OpenMVPluginSerialPortCommandResult &result) {
+                                                              out.result = result;
+                                                              out.gotResult = true;
+                                                              loop.quit();
+                                                          });
+
+    QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
+    port.command(command);
+    loop.exec();
+    QObject::disconnect(conn);
+    out.elapsedMs = timer.elapsed();
+    return out;
+}
+
+bool openFakePort(OpenMVPluginSerialPort &port, const QString &portName, QString *errorOut, int timeoutMs)
+{
+    bool gotResult = false;
+    QString error;
+
+    QEventLoop loop;
+    const QMetaObject::Connection conn = QObject::connect(&port, &OpenMVPluginSerialPort::openResult,
+                                                          &loop,
+                                                          [&](const QString &message) {
+                                                              error = message;
+                                                              gotResult = true;
+                                                              loop.quit();
+                                                          });
+
+    QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
+    port.open(portName);
+    loop.exec();
+    QObject::disconnect(conn);
+
+    if(errorOut)
+    {
+        *errorOut = error;
+    }
+
+    return gotResult && error.isEmpty();
+}
+
+QByteArray frameDumpRequest(int length)
+{
+    QByteArray request;
+    serializeByte(request, __USBDBG_CMD);
+    serializeByte(request, __USBDBG_FRAME_DUMP);
+    serializeLong(request, length);
+    return request;
+}
+
+QByteArray fwVersionRequest()
+{
+    QByteArray request;
+    serializeByte(request, __USBDBG_CMD);
+    serializeByte(request, __USBDBG_FW_VERSION);
+    serializeLong(request, FW_VERSION_RESPONSE_LEN);
+    return request;
+}
+
+struct R3Script
+{
+    QByteArray version;
+    QByteArray partial;
+    QByteArray lateTail;
+    QByteArray magic;
+    int lateTailDelayMs = 400;
+    std::atomic<int> frameDumpCount{0};
+    std::atomic<int> queryStatusCount{0};
+    std::atomic<int> fwVersionCount{0};
+    std::atomic<bool> answerQueryStatus{true};
+    std::atomic<bool> sendLateTail{true};
+};
+
+std::shared_ptr<FakeSerialDevicePlan> makeR3Plan(const std::shared_ptr<R3Script> &script)
+{
+    std::shared_ptr<FakeSerialDevicePlan> plan = std::make_shared<FakeSerialDevicePlan>();
+    plan->onWrite = [script](const QByteArray &rawWrite, FakeSerialDevice &device) {
+        if((rawWrite.size() < 2) || (static_cast<quint8>(rawWrite.at(0)) != __USBDBG_CMD))
+        {
+            return;
+        }
+
+        const int opcode = static_cast<quint8>(rawWrite.at(1));
+
+        if(opcode == __USBDBG_FRAME_DUMP)
+        {
+            script->frameDumpCount.fetch_add(1, std::memory_order_acq_rel);
+            device.scheduleBytes(script->partial, 0);
+
+            if(script->sendLateTail.load(std::memory_order_acquire))
+            {
+                device.scheduleBytes(script->lateTail, script->lateTailDelayMs);
+            }
+        }
+        else if(opcode == kUsbdbgQueryStatus)
+        {
+            script->queryStatusCount.fetch_add(1, std::memory_order_acq_rel);
+
+            if(script->answerQueryStatus.load(std::memory_order_acquire))
+            {
+                device.scheduleBytesAfterLast(script->magic, 10);
+            }
+        }
+        else if(opcode == __USBDBG_FW_VERSION)
+        {
+            script->fwVersionCount.fetch_add(1, std::memory_order_acq_rel);
+            device.scheduleBytes(script->version, 0);
+        }
+    };
+    return plan;
 }
 
 } // namespace
@@ -441,6 +575,131 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(stoppedSpy.count(), 1, 4000);
         QVERIFY(!io.isDecoderRunning());
         QVERIFY(io.shutdownDecoder(1000));
+    }
+
+    // R3: a late frame-dump tail that arrives after the old quiet-window drain
+    // would have finished, immediately before the next reply, must not be
+    // consumed as that reply. The host sends USBDBG_QUERY_STATUS (0x8D), scans
+    // for the 0xFFEEBBAA sentinel, discards the tail, and only then reads the
+    // next command's response. No new open is involved.
+    void lateFrameTailAfterDrainWindowIsResynchronized()
+    {
+        std::shared_ptr<R3Script> script = std::make_shared<R3Script>();
+        script->version = QByteArray::fromHex("0102030405060708090a0b0c");
+        script->partial = QByteArray("PPPP");
+        script->lateTail = QByteArray("TTTTTTTT");
+        script->magic = QByteArray::fromHex("aabbeeff");
+        script->lateTailDelayMs = 400; // > old quiet window and old 300ms max drain
+
+        std::shared_ptr<FakeSerialDevicePlan> plan = makeR3Plan(script);
+        OpenMVPluginSerialPort port(-1, -1, Q_NULLPTR,
+                                    [plan](const QString &name, QObject *parent) {
+                                        return new FakeSerialDevice(plan, name, parent);
+                                    });
+
+        QString openError;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &openError, 5000), qPrintable(openError));
+        QCOMPARE(script->queryStatusCount.load(std::memory_order_acquire), 0);
+
+        const PortCommandResult frame = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(frameDumpRequest(16), 16, 0, 0, true, true),
+            6000);
+
+        QVERIFY(frame.gotResult);
+        QVERIFY2(!frame.result.m_ok, "incomplete frame dump must not be reported as success");
+        QCOMPARE(frame.result.m_status, OpenMVPluginSerialPortResultStatus::TimedOut);
+        QVERIFY2(frame.elapsedMs >= 350,
+                 qPrintable(QStringLiteral("resync returned before the late tail/marker window: %1ms").arg(frame.elapsedMs)));
+        QVERIFY(script->queryStatusCount.load(std::memory_order_acquire) >= 1);
+
+        // The next reply is sent only after the late tail; the resync sentinel
+        // must have discarded the tail, so this read is byte-aligned.
+        const PortCommandResult version = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(fwVersionRequest(), FW_VERSION_RESPONSE_LEN, 0, 0),
+            3000);
+
+        QVERIFY(version.gotResult);
+        QVERIFY(version.result.m_ok);
+        QCOMPARE(version.result.m_status, OpenMVPluginSerialPortResultStatus::Ok);
+        QCOMPARE(version.result.m_data, script->version);
+        QVERIFY(version.elapsedMs < 1000);
+        QCOMPARE(plan->openCount.load(std::memory_order_acquire), 1);
+        QCOMPARE(plan->destroyCount.load(std::memory_order_acquire), 0);
+        QVERIFY(port.shutdownThread(1000));
+    }
+
+    // R3 negative path: if the status-marker probe is not answered, the port is
+    // closed and the session is treated as requiring recovery. A plain reopen
+    // is not accepted as synchronization: the next open requires the marker
+    // before it can succeed. Only then is a normal command accepted.
+    void resyncFailureClosesPortAndReopenRequiresStatusMarker()
+    {
+        std::shared_ptr<R3Script> script = std::make_shared<R3Script>();
+        script->version = QByteArray::fromHex("1102030405060708090a0b0c");
+        script->partial = QByteArray("PPPP");
+        script->lateTail = QByteArray("TTTTTTTT");
+        script->magic = QByteArray::fromHex("aabbeeff");
+        script->lateTailDelayMs = 300;
+        script->answerQueryStatus.store(false, std::memory_order_release);
+
+        std::shared_ptr<FakeSerialDevicePlan> plan = makeR3Plan(script);
+        OpenMVPluginSerialPort port(-1, -1, Q_NULLPTR,
+                                    [plan](const QString &name, QObject *parent) {
+                                        return new FakeSerialDevice(plan, name, parent);
+                                    });
+
+        QString openError;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &openError, 5000), qPrintable(openError));
+
+        const PortCommandResult frame = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(frameDumpRequest(16), 16, 0, 0, true, true),
+            8000);
+
+        QVERIFY(frame.gotResult);
+        QVERIFY(!frame.result.m_ok);
+        QCOMPARE(frame.result.m_status, OpenMVPluginSerialPortResultStatus::Disconnected);
+        QVERIFY2(frame.elapsedMs >= 800,
+                 qPrintable(QStringLiteral("resync failure returned too early: %1ms").arg(frame.elapsedMs)));
+        QVERIFY(script->queryStatusCount.load(std::memory_order_acquire) >= 1);
+
+        // The port was closed on resync failure; a following command must not be
+        // written to the unaligned stream.
+        const PortCommandResult whileClosed = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(fwVersionRequest(), FW_VERSION_RESPONSE_LEN, 0, 0),
+            2000);
+        QVERIFY(whileClosed.gotResult);
+        QVERIFY(!whileClosed.result.m_ok);
+        QCOMPARE(whileClosed.result.m_status, OpenMVPluginSerialPortResultStatus::Disconnected);
+        QCOMPARE(script->fwVersionCount.load(std::memory_order_acquire), 0);
+
+        // Reopen without a status marker: rejected, because close/open is not
+        // assumed to reset the device parser or flush a residual tail.
+        QString reopenError;
+        QVERIFY2(!openFakePort(port, QStringLiteral("fake"), &reopenError, 6000),
+                 "reopen without a status marker was accepted");
+        QVERIFY(!reopenError.isEmpty());
+        QCOMPARE(script->fwVersionCount.load(std::memory_order_acquire), 0);
+
+        // Reopen with the protocol marker: accepted and byte-aligned.
+        script->answerQueryStatus.store(true, std::memory_order_release);
+        const int queriesBefore = script->queryStatusCount.load(std::memory_order_acquire);
+        QString reopenError2;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &reopenError2, 6000), qPrintable(reopenError2));
+        QVERIFY(script->queryStatusCount.load(std::memory_order_acquire) > queriesBefore);
+
+        const PortCommandResult version = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(fwVersionRequest(), FW_VERSION_RESPONSE_LEN, 0, 0),
+            3000);
+        QVERIFY(version.gotResult);
+        QVERIFY(version.result.m_ok);
+        QCOMPARE(version.result.m_status, OpenMVPluginSerialPortResultStatus::Ok);
+        QCOMPARE(version.result.m_data, script->version);
+        QVERIFY(port.shutdownThread(1000));
     }
 };
 

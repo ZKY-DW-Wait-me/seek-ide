@@ -1,9 +1,14 @@
-# 离线协议/逻辑测试（Offline USBDBG model tests）
+# 离线协议/逻辑测试（Python reference model + 生产 C++ Qt Test）
 
-> **范围声明：本目录是纯 Python 的离线模型测试，不是实机测试，也不是真实 C++/Qt 驱动测试。**
-> 它不打开串口、不连接开发板、不执行固件、不加载 Qt 库。通过只说明模型契约自洽、可作为 Lead 实现
-> `openmvpluginserialport.cpp` / `openmvpluginio.cpp` 时的对照规范；实机/真实驱动验证仍需在有板子时单独进行，
-> 当前标记为 **BLOCKED**。
+> **范围声明：本文件目录 `tests/*.py` 是纯 Python 的离线参考模型，不是实机测试，也不是真实 C++/Qt 驱动测试。**
+> 它不打开串口、不连接开发板、不执行固件、不加载 Qt 库。45 项 Python 测试通过只说明模型契约自洽，
+> **不能**写成生产协议回归通过。
+>
+> **生产 C++ 的 Qt Test / fake transport 测试在 [`tests/cpp/`](cpp/README.md)**：它直接编译并运行
+> `qt-creator/src/plugins/openmv/` 下的生产 transport/IO/decoder 源码，由 fake device 驱动（不接实机），
+> 是 R1–R4 的回归测试。运行入口：`python scripts\cpp_tests.py`（`scripts\verify.py` 默认包含）。
+>
+> 实机/真实 USB 链路验证仍需在有板子时单独进行，当前标记为 **BLOCKED**。
 
 ## 文件
 
@@ -22,15 +27,22 @@ python tests\run_tests.py --quiet
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-或统一入口：
+或统一入口（默认包含生产 C++ Qt Test；需要 Qt 6/CMake/Ninja）：
 
 ```powershell
-python scripts\verify.py                  # lint + 离线测试 + 汇总（不构建）
+python scripts\verify.py                  # lint + Python 参考模型 + 生产 C++ Qt Test
+python scripts\verify.py --skip-cpp-tests # 没有 Qt 工具链时只跑 lint + Python 模型
+python scripts\cpp_tests.py               # 只构建并运行生产 C++ Qt Test
 ```
 
-## 对齐的契约（与 Lead 确认）
+日志：`build/lint/cpp-tests.log`（C++）、`build/lint/tests.log`（Python 模型）、`build/lint/verify.log`。
 
-状态、预算常量与 Lead 的 Qt WIP 保持一致，便于评审逐条对照：
+## 对齐的契约（Python 参考模型；R3 之前的重同步语义已落后于生产 C++）
+
+状态、预算常量与生产 C++ 基本对齐；**但 R3 之后，生产 C++ 的重同步已改为
+`USBDBG_QUERY_STATUS (0x8D)` / `0xFFEEBBAA` 标记**，本 Python 模型仍保留旧的“有界 drain 后继续用端口”
+假设。凡涉及超时后重同步、取消后重开、迟到尾部隔离的权威行为，以 [`tests/cpp/`](cpp/README.md) 与生产
+`openmvpluginserialport.cpp` 为准，不要把下面的旧 drain 描述当成生产同步证明。
 
 - 命令终态：`Ok / Partial / TimedOut / Cancelled / Disconnected`（任务书里的 "Timeout" 对应 `TimedOut`），
   每个命令恰有一个终态；`CommandRunner.run` 的 `on_result` 回调恰好调用一次。
@@ -38,9 +50,13 @@ python scripts\verify.py                  # lint + 离线测试 + 汇总（不�
   - overall deadline 从**读阶段开始**计时，**不因进展重置**（`test_overall_deadline_is_not_reset_by_progress`）。
   - 只有 idle/stall 计时器在收到数据时重置。
   - frame dump 用固定 200ms stall（`test_frame_dump_stall_uses_short_budget_and_recovers`）；
-    不完整 chunk → `TimedOut`，做有界 drain 但**不关闭端口**，由 IO 计数。
+    **Python 模型仍按旧口径**做有界 drain 后继续用端口；生产 C++ 自 R3 起必须先通过
+    `USBDBG_QUERY_STATUS (0x8D)` / `0xFFEEBBAA` 标记确认对齐，否则关闭端口并报 `Disconnected`
+    （权威测试见 `tests/cpp` 的 `lateFrameTailAfterDrainWindowIsResynchronized` /
+    `resyncFailureClosesPortAndReopenRequiresStatusMarker`）。
   - abortOkay 的 `TX_BUF` 用 idle stall（串口 1000ms / WiFi 3000ms；测试用比例缩短的 `TimeoutConfig`），
-    返回 `Partial` 且 `ok=True`、端口保持打开（`test_abortable_idle_stall_returns_partial_and_keeps_port`）。
+    模型返回 `Partial` 且 `ok=True`、端口保持打开；生产 C++ 自 R3 起仅在标记重同步成功后返回 `Partial`，
+    否则关闭端口并报 `Disconnected`。
   - 普通命令超时/数据不足 → 关闭端口并视为 fatal（`test_non_abortable_stall_waits_for_overall_deadline`、
     `test_partial_ordinary_response_is_fatal_partial`、`test_ordinary_timeout_closes_port_and_reopen_recovers`）。
   - 断线及时返回 `Disconnected`，不等 overall deadline（`test_disconnect_is_reported_promptly`）。
@@ -63,8 +79,9 @@ python scripts\verify.py                  # lint + 离线测试 + 汇总（不�
   - `stop`/`invalidate`/`disconnect`/`reopen` 使 epoch++：旧帧不再显示，旧解码结果到达时被丢弃
     （`test_invalidate_makes_old_decode_results_stale`、`test_disconnect_invalidates_epoch_and_stale_decode`、
     `test_stop_before_next_frame_invalidates_old_decode`）。
-  - 迟到 chunk 在 drain 中被丢弃、不污染下一帧；旧 generation 的 `feed` 被计为 stale 丢弃
+  - 模型假设迟到 chunk 在 drain 中被丢弃、不污染下一帧；旧 generation 的 `feed` 被计为 stale 丢弃
     （`test_late_chunk_is_drained_and_does_not_pollute_next_frame`、`test_new_frame_size_supersedes_incomplete_assembly`）。
+    **注意：生产 C++ 不再把 drain 视为同步证明，迟到尾部恢复由 `tests/cpp` 的标记重同步测试覆盖。**
 - 取消：
   - 仅 shutdown/disconnect 取消 in-flight：传输层关端口保协议同步，返回 `Cancelled`，下一帧需重连
     （`test_shutdown_cancel_mid_frame_requires_reopen_and_recovers`）。
@@ -90,13 +107,15 @@ python scripts\verify.py                  # lint + 离线测试 + 汇总（不�
 ## 明确未覆盖 / 需 Lead 注意
 
 1. **不是实机验证**：真实 USB 时序、固件行为、板端断线/重启、K230 摄像头负载、100 次连断均未测试，标 BLOCKED。
-2. **不是真实 C++ 执行**：Qt `QSerialPort::waitForReadyRead` 实际等待语义、QThread/queued connection、
-   `std::atomic_bool` 跨线程可见性、`QImage` 线程安全、事件循环行为均未在真实构建中验证；由 Lead 的构建与评审覆盖。
+2. **不是真实 C++ 执行**：本目录不加载 Qt、不编译生产 C++。Qt 信号/queued connection、QThread 退出、
+   `std::atomic_bool` 跨线程可见性、真实 `QImage` 解码、deleteLater/事件循环行为由 **`tests/cpp/`（生产 C++
+   Qt Test）** 覆盖；实机 USB 等待语义仍由硬件验收覆盖（BLOCKED）。
 3. 模型用虚拟时钟与脚本化事件，比例缩短了超时（`FAST` 配置）；真实默认值为 5000/1000/200ms（WiFi 10000/3000ms）。
-4. 有界 drain 只能吸收窗口内迟到字节：如果设备在 drain 窗口之后才吐旧响应，真实链路仍可能失步；
-   协议上依赖「超时后关闭端口或重连」策略，实机需验证。
-5. 多出预期长度的响应会被截断并丢弃多余字节（`extra_bytes_discarded`）；若多余字节恰好是下一命令的响应，
-   真实链路会失步——模型只记录该风险，不声称已解决。
+4. **旧口径风险（模型仍保留）**：有界 drain 只能吸收窗口内迟到字节，drain 窗口之后才到的旧尾部不能证明同步。
+   生产 C++ 自 R3 起改用 `USBDBG_QUERY_STATUS (0x8D)` 标记重同步，失败则关闭端口并要求重开时再次通过标记探测；
+   相关负向测试见 `tests/cpp`（旧的 R2 代码在 `build/r3-test-prefix.log` 中失败）。
+5. 多出预期长度的响应：模型记录 `extra_bytes_discarded`；生产 C++ 自 R3 起不再把多余字节当可忽略数据，而是视为
+   失步并走标记重同步，失败则关闭端口报 `Disconnected`。实机行为仍待验收。
 6. `stop` 在最后一个 chunk 已在途时到达：模型按「chunk 到帧边界后若帧已完整则正常发布」处理；
    若 Lead 希望 stop 连完整帧也丢弃，需要同步调整模型与测试。
 7. `TimedOut` 命名：任务书文字是 "Timeout"；Qt WIP 枚举是 `TimedOut`。若最终枚举改名，请同步修改

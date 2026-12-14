@@ -1,23 +1,34 @@
-# scripts/ — lint 与离线验证入口
+# scripts/ — lint、模型测试与生产 C++ 测试入口
 
-> 本目录只做静态检查（lint）与离线模型测试编排；**不构建项目、不接触硬件**。
-> 构建与成品由 Lead 用 `make.py` 单独执行。实机/真实 C++ 驱动验证依赖开发板，当前 **BLOCKED**。
+> 本目录做静态检查（lint）、Python 参考模型测试和生产 C++ Qt Test 编排。
+> `verify.py` 会构建/运行 `tests/cpp` 测试目标（生产 transport/IO/decoder + fake transport），
+> 但**不构建 IDE、不接触真实串口/硬件**；IDE 成品由 Lead 用 `make.py` 单独执行。
+> 实机验证依赖开发板，当前 **BLOCKED**。
 
 | 文件 | 作用 |
 |---|---|
 | `lint.py` | 统一 lint 入口：Python(ruff) + YAML/JSON workflows + C++(cppcheck)；写日志、非零退出 |
-| `verify.py` | 一次运行 lint + 离线测试 + 汇总；不调用构建 |
+| `cpp_tests.py` | 构建并运行 `tests/cpp` 生产 C++ Qt Test（fake transport/device；`QT_QPA_PLATFORM=offscreen`）；日志 `build/lint/cpp-tests.log` |
+| `verify.py` | 一次运行 lint + Python 参考模型 + 生产 C++ Qt Test + 汇总 |
 | `cppcheck-suppressions.txt` | 已审阅的 cppcheck 抑制项（仅历史误报/第三方；不得 suppress 真实 warning） |
 
-离线协议模型测试在 [`../tests/`](../tests/README.md)。
+- Python 参考模型测试：[`../tests/README.md`](../tests/README.md)（**不加载 Qt/生产 C++，不是生产回归**）。
+- 生产 C++ Qt Test：[`../tests/cpp/README.md`](../tests/cpp/README.md)（R1–R4 的权威离线回归；仍需实机验收）。
 
 ## 快速开始
 
 ```powershell
 cd D:\vscode\project_canmv_ide\canmv_ide
 
-# 一次跑完 lint + 离线测试（推荐入口；约 2 分钟冷缓存 / <5 秒热缓存）
+# 一次跑完 lint + Python 参考模型 + 生产 C++ Qt Test（推荐入口；首次含测试目标构建约 25s）
 python scripts\verify.py
+
+# 没有 Qt 6/CMake/Ninja 时跳过生产 C++ 测试（此时不能声称生产 C++ 已验证）
+python scripts\verify.py --skip-cpp-tests
+
+# 只构建并运行生产 C++ Qt Test
+python scripts\cpp_tests.py
+python scripts\cpp_tests.py --test-filter lateFrameTailAfterDrainWindowIsResynchronized
 
 # 只跑静态检查
 python scripts\lint.py
@@ -86,14 +97,27 @@ python tests\run_tests.py
 ## verify.py 行为
 
 1. 运行 `scripts/lint.py`（默认全部三项，可 `--skip-lint`；`--lint-arg=...` 透传 lint 参数）。
-2. 运行 `tests/run_tests.py`（可 `--skip-tests`；`--test-arg=...` 透传）。
-3. 打印并写入 `build/lint/verify.log` 的汇总：各步耗时、退出状态、日志路径、总结果。
-4. 明确打印：**不构建、不接触硬件；离线模型测试不是实机/真实 C++ 驱动验证**。
-5. 常用：`python scripts\verify.py --lint-arg=--cpp-root=<路径>`（对指定检出跑 C++）、`--lint-arg=--cpp-strict`、`--log-dir build\lint-strict`。
+2. 运行 `tests/run_tests.py`（可 `--skip-tests`；`--test-arg=...` 透传）——纯 Python 参考模型。
+3. 运行 `scripts/cpp_tests.py`（可 `--skip-cpp-tests`）——构建并运行 `tests/cpp` 生产 C++ Qt Test；
+   工具链缺失时该步失败并提示，可用 `--skip-cpp-tests` 显式跳过（跳过时不能声称生产 C++ 已验证）。
+4. 打印并写入 `build/lint/verify.log` 的汇总：各步耗时、退出状态、日志路径、总结果。
+5. 明确打印：**不构建 IDE、不接触硬件；Python 模型不是生产 C++；生产 C++ 测试也不等于实机验证**。
+6. 常用：`python scripts\verify.py --lint-arg=--cpp-root=<路径>`（对指定检出跑 C++）、`--lint-arg=--cpp-strict`、`--log-dir build\lint-strict`。
+
+## cpp_tests.py 行为
+
+- 自动发现 Qt 6（`--qt-dir`/`QT_DIR`/`QTDIR`/`QT_ROOT_DIR`，默认探测 `D:\QT\6.5.3\mingw_64`）、
+  CMake、Ninja、MinGW；`cmake -S tests/cpp -B build/tests-cpp -G Ninja ...` 构建
+  `tst_openmv_production`，再用 `QT_QPA_PLATFORM=offscreen` 运行。
+- 编译的生产源码：`openmvpluginserialport.cpp`、`openmvpluginio.cpp`、`openmvpluginshutdown.cpp`、
+  `tools/myqserialportinfo.cpp`；fake 设备替换真实 USB 串口，不触碰硬件。
+- 统一日志 `build/lint/cpp-tests.log`（含 configure/build/run 命令与完整输出）。
+- 退出码：`0` 通过；`1` 构建或测试失败；`2` 缺少 Qt/CMake/Ninja 等工具链。
 
 ## 已知限制
 
 - 没有 clang-tidy/clang-format；C++ 仅 cppcheck（Qt 宏/包含路径的误报已通过 `--library=qt` + 审阅抑制处理），不等价于 clang 静态分析或编译。
 - cppcheck 的 advisory（performance/portability）不构成正确性结论；`--cpp-strict` 会因历史风格项失败，需要先逐条审阅（默认不开启）。
-- 本脚本不检查 C++ 编译/链接；编译与 0 warning 由 Lead 的构建日志验证。
-- 离线模型测试不覆盖真实串口时序、固件行为、Qt 线程与解码器；实机项 BLOCKED。
+- `cpp_tests.py` 只构建测试目标（production 源文件 + fake transport）；IDE 的链接/安装包由 Lead 的 `make.py` 验证。
+- Python 模型不覆盖真实串口时序/固件/Qt 线程；生产 C++ Qt Test 覆盖 Qt 信号、线程退出、真实解码与 fake transport 的时序，
+  但不等于实机 USB 行为；实机项 BLOCKED。

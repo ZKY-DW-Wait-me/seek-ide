@@ -29,9 +29,9 @@ constexpr int kFrameHeight = 64;
 // these tests are independent of whether the production header declares it.
 constexpr int kUsbdbgQueryStatus = 0x8D;
 
-QByteArray makePng(QRgb color)
+QByteArray makePngSized(int width, int height, QRgb color)
 {
-    QImage image(kFrameWidth, kFrameHeight, QImage::Format_RGB888);
+    QImage image(width, height, QImage::Format_RGB888);
     image.fill(QColor::fromRgb(color));
 
     QByteArray encoded;
@@ -43,6 +43,11 @@ QByteArray makePng(QRgb color)
     }
 
     return encoded;
+}
+
+QByteArray makePng(QRgb color)
+{
+    return makePngSized(kFrameWidth, kFrameHeight, color);
 }
 
 QRgb colorForFrame(int index)
@@ -225,6 +230,128 @@ struct R3Script
     std::atomic<bool> answerQueryStatus{true};
     std::atomic<bool> sendLateTail{true};
 };
+
+struct MtuFrameScript
+{
+    QByteArray frame;
+    int width = 128;
+    int height = 128;
+    int mtu = 64;
+    int rejectSize = 0; // if > 0, FRAME_SIZE advertises this compressed size
+    std::atomic<int> learnCount{0};
+    std::atomic<int> frameSizeCount{0};
+    std::atomic<int> frameDumpCount{0};
+    int offset = 0;
+};
+
+void installMtuFrameScript(FakeIoTransport &transport, const std::shared_ptr<MtuFrameScript> &script)
+{
+    transport.setCommandHandler([script](const OpenMVPluginSerialPortCommand &command, FakeIoTransport &fake) {
+        const QByteArray &data = command.m_data;
+
+        if(data.isEmpty())
+        {
+            // LEARN_MTU uses an empty write with a 4-byte response length.
+            if(command.m_responseLen == 4)
+            {
+                script->learnCount.fetch_add(1, std::memory_order_acq_rel);
+                QByteArray mtu;
+                serializeLong(mtu, script->mtu);
+                fake.respond(OpenMVPluginSerialPortCommandResult(true, mtu, OpenMVPluginSerialPortResultStatus::Ok));
+                return;
+            }
+
+            fake.respond(OpenMVPluginSerialPortCommandResult(false, QByteArray(), OpenMVPluginSerialPortResultStatus::Disconnected));
+            return;
+        }
+
+        if((data.size() < 2) || (static_cast<quint8>(data.at(0)) != __USBDBG_CMD))
+        {
+            fake.respond(OpenMVPluginSerialPortCommandResult(false, QByteArray(), OpenMVPluginSerialPortResultStatus::Disconnected));
+            return;
+        }
+
+        const int opcode = static_cast<quint8>(data.at(1));
+
+        if(opcode == __USBDBG_FRAME_SIZE)
+        {
+            script->frameSizeCount.fetch_add(1, std::memory_order_acq_rel);
+            script->offset = 0;
+
+            const int advertisedSize = (script->rejectSize > 0) ? script->rejectSize : script->frame.size();
+            QByteArray header;
+            serializeLong(header, script->width);
+            serializeLong(header, script->height);
+            serializeLong(header, advertisedSize);
+            fake.respond(OpenMVPluginSerialPortCommandResult(true, header, OpenMVPluginSerialPortResultStatus::Ok));
+        }
+        else if(opcode == __USBDBG_FRAME_DUMP)
+        {
+            script->frameDumpCount.fetch_add(1, std::memory_order_acq_rel);
+
+            const int length = qMin(command.m_responseLen, script->frame.size() - script->offset);
+
+            if(length <= 0)
+            {
+                fake.respond(OpenMVPluginSerialPortCommandResult(false, QByteArray(), OpenMVPluginSerialPortResultStatus::Disconnected));
+                return;
+            }
+
+            const QByteArray chunk = script->frame.mid(script->offset, length);
+            script->offset += length;
+            fake.respond(OpenMVPluginSerialPortCommandResult(true, chunk, OpenMVPluginSerialPortResultStatus::Ok));
+        }
+        else
+        {
+            fake.respond(OpenMVPluginSerialPortCommandResult(false, QByteArray(), OpenMVPluginSerialPortResultStatus::Disconnected));
+        }
+    });
+}
+
+struct CancelScript
+{
+    QByteArray partial;
+    QByteArray version;
+    QByteArray magic;
+    std::atomic<bool> answerSync{false};
+    std::atomic<int> frameDumpCount{0};
+    std::atomic<int> fwVersionCount{0};
+    std::atomic<int> queryStatusCount{0};
+};
+
+std::shared_ptr<FakeSerialDevicePlan> makeCancelPlan(const std::shared_ptr<CancelScript> &script)
+{
+    std::shared_ptr<FakeSerialDevicePlan> plan = std::make_shared<FakeSerialDevicePlan>();
+    plan->onWrite = [script](const QByteArray &rawWrite, FakeSerialDevice &device) {
+        if((rawWrite.size() < 2) || (static_cast<quint8>(rawWrite.at(0)) != __USBDBG_CMD))
+        {
+            return;
+        }
+
+        const int opcode = static_cast<quint8>(rawWrite.at(1));
+
+        if(opcode == __USBDBG_FRAME_DUMP)
+        {
+            script->frameDumpCount.fetch_add(1, std::memory_order_acq_rel);
+            device.scheduleBytes(script->partial, 0);
+        }
+        else if(opcode == kUsbdbgQueryStatus)
+        {
+            script->queryStatusCount.fetch_add(1, std::memory_order_acq_rel);
+
+            if(script->answerSync.load(std::memory_order_acquire))
+            {
+                device.scheduleBytes(script->magic, 0);
+            }
+        }
+        else if(opcode == __USBDBG_FW_VERSION)
+        {
+            script->fwVersionCount.fetch_add(1, std::memory_order_acq_rel);
+            device.scheduleBytes(script->version, 0);
+        }
+    };
+    return plan;
+}
 
 std::shared_ptr<FakeSerialDevicePlan> makeR3Plan(const std::shared_ptr<R3Script> &script)
 {
@@ -690,6 +817,145 @@ private slots:
         QString reopenError2;
         QVERIFY2(openFakePort(port, QStringLiteral("fake"), &reopenError2, 6000), qPrintable(reopenError2));
         QVERIFY(script->queryStatusCount.load(std::memory_order_acquire) > queriesBefore);
+
+        const PortCommandResult version = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(fwVersionRequest(), FW_VERSION_RESPONSE_LEN, 0, 0),
+            3000);
+        QVERIFY(version.gotResult);
+        QVERIFY(version.result.m_ok);
+        QCOMPARE(version.result.m_status, OpenMVPluginSerialPortResultStatus::Ok);
+        QCOMPARE(version.result.m_data, script->version);
+        QVERIFY(port.shutdownThread(1000));
+    }
+
+    // R4: production IO parser + decoder with a learned MTU smaller than the
+    // compressed frame; the frame is split into multiple FRAME_DUMP commands,
+    // reassembled, decoded and displayed.
+    void learnedMtuMultiChunkFrameRoundTrip()
+    {
+        std::shared_ptr<MtuFrameScript> script = std::make_shared<MtuFrameScript>();
+        script->width = 128;
+        script->height = 128;
+        script->mtu = 64;
+        script->frame = makePngSized(script->width, script->height, colorForFrame(5));
+        QVERIFY2(script->frame.size() > script->mtu, "test frame must require multiple chunks at MTU 64");
+
+        FakeIoTransport transport;
+        installMtuFrameScript(transport, script);
+        OpenMVPluginIO io(&transport);
+
+        QSignalSpy learnedSpy(&io, &OpenMVPluginIO::learnedMTU);
+        QList<int> displayedFrames;
+        connect(&io, &OpenMVPluginIO::frameBufferData, this, [&](const QPixmap &pixmap) {
+            displayedFrames.append(frameIndexForPixel(pixmap.toImage().pixel(0, 0)));
+        });
+
+        io.learnMTU();
+        QTRY_COMPARE_WITH_TIMEOUT(learnedSpy.count(), 1, 3000);
+        QCOMPARE(learnedSpy.at(0).at(0).toBool(), true);
+
+        io.frameSizeDump();
+        QTRY_VERIFY_WITH_TIMEOUT((!displayedFrames.isEmpty())
+                                 && (!io.frameSizeDumpQueued())
+                                 && (!io.isDecodeInFlight())
+                                 && (io.pendingDecodeFrameCount() == 0)
+                                 && (script->frameSizeCount.load(std::memory_order_acquire) == 1), 5000);
+
+        const int expectedChunks = (script->frame.size() + script->mtu - 1) / script->mtu;
+        QVERIFY(expectedChunks >= 2);
+        QCOMPARE(script->frameDumpCount.load(std::memory_order_acquire), expectedChunks);
+        QCOMPARE(displayedFrames.last(), 5);
+    }
+
+    // R4: an oversized frame (too many chunks at the learned MTU) is rejected
+    // before any FRAME_DUMP command is sent; production parser emits an empty
+    // frame and keeps the command queue clean.
+    void oversizedFrameChunkCountIsRejectedBeforeAnyDump()
+    {
+        std::shared_ptr<MtuFrameScript> script = std::make_shared<MtuFrameScript>();
+        script->frame = makePng(colorForFrame(0));
+        script->mtu = 64;
+        script->rejectSize = 2000000; // 2,000,000 / 64 = 31250 chunks > 16384
+
+        FakeIoTransport transport;
+        installMtuFrameScript(transport, script);
+        OpenMVPluginIO io(&transport);
+
+        QSignalSpy learnedSpy(&io, &OpenMVPluginIO::learnedMTU);
+        QSignalSpy emptySpy(&io, &OpenMVPluginIO::frameBufferEmpty);
+
+        io.learnMTU();
+        QTRY_COMPARE_WITH_TIMEOUT(learnedSpy.count(), 1, 3000);
+        QCOMPARE(learnedSpy.at(0).at(0).toBool(), true);
+
+        io.frameSizeDump();
+        QTRY_VERIFY_WITH_TIMEOUT((emptySpy.count() >= 1) && (!io.frameSizeDumpQueued()), 3000);
+
+        QCOMPARE(script->frameSizeCount.load(std::memory_order_acquire), 1);
+        QCOMPARE(script->frameDumpCount.load(std::memory_order_acquire), 0);
+        QCOMPARE(emptySpy.last().at(0).toBool(), true);
+    }
+
+    // R4: cancelling a production transport command mid-read closes the port and
+    // marks the session as requiring the protocol marker; a later reopen must
+    // send QUERY_STATUS before the stream is used again.
+    void cancelledCommandClosesPortAndNextOpenRequiresMarker()
+    {
+        std::shared_ptr<CancelScript> script = std::make_shared<CancelScript>();
+        script->partial = QByteArray("PPPP");
+        script->version = QByteArray::fromHex("2102030405060708090a0b0c");
+        script->magic = QByteArray::fromHex("aabbeeff");
+
+        std::shared_ptr<FakeSerialDevicePlan> plan = makeCancelPlan(script);
+        OpenMVPluginSerialPort port(-1, -1, Q_NULLPTR,
+                                    [plan](const QString &name, QObject *parent) {
+                                        return new FakeSerialDevice(plan, name, parent);
+                                    });
+
+        QString openError;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &openError, 5000), qPrintable(openError));
+
+        OpenMVPluginSerialPortCommandResult cancelledResult;
+        bool gotCancelled = false;
+        qint64 cancelElapsedMs = 0;
+        QEventLoop loop;
+        QElapsedTimer timer;
+        timer.start();
+        const QMetaObject::Connection conn = connect(&port, &OpenMVPluginSerialPort::commandResult,
+                                                     &loop, [&](const OpenMVPluginSerialPortCommandResult &result) {
+                                                         cancelledResult = result;
+                                                         gotCancelled = true;
+                                                         cancelElapsedMs = timer.elapsed();
+                                                         loop.quit();
+                                                     });
+        QTimer::singleShot(40, &loop, [&port] { port.cancelCurrentCommand(); });
+        QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+        port.command(OpenMVPluginSerialPortCommand(frameDumpRequest(16), 16, 0, 0, true, true));
+        loop.exec();
+        disconnect(conn);
+
+        QVERIFY(gotCancelled);
+        QVERIFY(!cancelledResult.m_ok);
+        QCOMPARE(cancelledResult.m_status, OpenMVPluginSerialPortResultStatus::Cancelled);
+        QVERIFY2(cancelElapsedMs < 1000,
+                 qPrintable(QStringLiteral("cancel took too long: %1ms").arg(cancelElapsedMs)));
+        QCOMPARE(script->frameDumpCount.load(std::memory_order_acquire), 1);
+
+        const PortCommandResult whileClosed = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(fwVersionRequest(), FW_VERSION_RESPONSE_LEN, 0, 0),
+            2000);
+        QVERIFY(whileClosed.gotResult);
+        QVERIFY(!whileClosed.result.m_ok);
+        QCOMPARE(whileClosed.result.m_status, OpenMVPluginSerialPortResultStatus::Disconnected);
+        QCOMPARE(script->fwVersionCount.load(std::memory_order_acquire), 0);
+
+        // The next open must perform the protocol status-marker probe.
+        script->answerSync.store(true, std::memory_order_release);
+        QString reopenError;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &reopenError, 5000), qPrintable(reopenError));
+        QVERIFY(script->queryStatusCount.load(std::memory_order_acquire) >= 1);
 
         const PortCommandResult version = runPortCommand(
             port,

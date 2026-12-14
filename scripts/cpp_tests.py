@@ -24,9 +24,117 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+TEST_CLASS_NAME = "TestOpenMVProduction"
+FRAMEWORK_TESTS = ("initTestCase", "cleanupTestCase")
+
+# Key production regression functions that MUST actually execute and PASS.
+# QtTest reports Totals including initTestCase/cleanupTestCase, so the default
+# run expects len(EXPECTED_FUNCTIONAL_TESTS) + 2 passed tests.
+EXPECTED_FUNCTIONAL_TESTS = (
+    "continuousInputStillDisplaysCompletedFrame",
+    "staleEpochResultIsDropped",
+    "shutdownGateWaitsForUncooperativeWorker",
+    "shutdownGateCompletesAsynchronouslyWhenIdle",
+    "overBudgetSerialWorkerDefersShutdownUntilThreadStops",
+    "overBudgetDecoderDefersShutdownUntilThreadStops",
+    "lateFrameTailAfterDrainWindowIsResynchronized",
+    "resyncFailureClosesPortAndReopenRequiresStatusMarker",
+    "emptyResponseTimeoutRequiresStatusMarkerOnReopen",
+    "learnMtuCancelRequiresStatusMarkerOnReopen",
+    "learnedMtuMultiChunkFrameRoundTrip",
+    "oversizedFrameChunkCountIsRejectedBeforeAnyDump",
+    "cancelledCommandClosesPortAndNextOpenRequiresMarker",
+    "unsupportedMarkerRequiresExplicitLegacyRecovery",
+)
+
 
 def project_root() -> Path:
     return Path(__file__).resolve().parent.parent
+
+
+def normalize_test_name(name: str) -> str:
+    name = name.strip()
+
+    if name.endswith("()"):
+        name = name[:-2]
+
+    return name
+
+
+def resolve_expected_tests(filters: Optional[Sequence[str]]) -> Tuple[Optional[List[str]], str]:
+    """Returns (expected, error). None filters means the full key suite."""
+    if not filters:
+        return list(EXPECTED_FUNCTIONAL_TESTS), ""
+
+    requested = [normalize_test_name(item) for item in filters if item.strip()]
+    if not requested:
+        return list(EXPECTED_FUNCTIONAL_TESTS), ""
+
+    unknown = [name for name in requested if name not in EXPECTED_FUNCTIONAL_TESTS]
+    if unknown:
+        return None, "unknown --test-filter name(s): %s" % ", ".join(unknown)
+
+    # Preserve caller order but remove duplicates.
+    deduped: List[str] = []
+    for name in requested:
+        if name not in deduped:
+            deduped.append(name)
+
+    return deduped, ""
+
+
+def parse_qt_result_text(
+    text: str,
+    expected_tests: Sequence[str],
+    *,
+    class_name: str = TEST_CLASS_NAME,
+    framework_tests: Sequence[str] = FRAMEWORK_TESTS,
+) -> Tuple[bool, str, Dict[str, int]]:
+    """Strictly parse this run's QtTest .txt result file.
+
+    Returns (ok, error, totals). Missing/unparseable Totals or a mismatch
+    between the expected key functions and actual PASS lines are failures.
+    """
+    totals_match = re.search(
+        r"^Totals:\s*(\d+)\s+passed,\s*(\d+)\s+failed,\s*(\d+)\s+skipped,\s*(\d+)\s+blacklisted\b",
+        text,
+        re.MULTILINE,
+    )
+    if totals_match is None:
+        return False, "QtTest Totals line missing or unparseable in result file", {}
+
+    totals = {
+        "passed": int(totals_match.group(1)),
+        "failed": int(totals_match.group(2)),
+        "skipped": int(totals_match.group(3)),
+        "blacklisted": int(totals_match.group(4)),
+    }
+
+    if (totals["failed"] != 0) or (totals["skipped"] != 0) or (totals["blacklisted"] != 0):
+        return False, "QtTest reported failed/skipped/blacklisted tests: %s" % totals, totals
+
+    pass_lines = re.findall(r"^PASS\s*:\s*([A-Za-z_][\w:]*)::(\w+)\(\)\s*$", text, re.MULTILINE)
+    passed_by_class = {(cls, name) for cls, name in pass_lines}
+
+    expected_keys = [(class_name, name) for name in expected_tests]
+    missing = [name for name in expected_tests if (class_name, name) not in passed_by_class]
+    framework_missing = [name for name in framework_tests if (class_name, name) not in passed_by_class]
+
+    if missing:
+        return False, "expected key test(s) did not PASS/execute: %s" % ", ".join(missing), totals
+    if framework_missing:
+        return False, "QtTest framework test(s) missing: %s" % ", ".join(framework_missing), totals
+
+    expected_passed = len(expected_keys) + len(framework_tests)
+    if totals["passed"] != expected_passed:
+        return (
+            False,
+            "QtTest passed count mismatch: expected %d (%d key + %d framework), got %d"
+            % (expected_passed, len(expected_keys), len(framework_tests), totals["passed"]),
+            totals,
+        )
+
+    return True, "", totals
 
 
 def find_qt_dir(explicit: Optional[str]) -> Optional[Path]:
@@ -194,6 +302,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         emit("ERROR: tests/cpp directory missing: %s" % tests_dir)
         return finish(2, "tests/cpp missing")
 
+    expected_tests, filter_error = resolve_expected_tests(args.test_filter)
+    if filter_error:
+        emit("ERROR: %s" % filter_error)
+        emit("       known tests: %s" % ", ".join(EXPECTED_FUNCTIONAL_TESTS))
+        return finish(2, "invalid --test-filter")
+
+    assert expected_tests is not None
+    emit("expected key tests: %d (+ %d QtTest framework tests)" % (len(expected_tests), len(FRAMEWORK_TESTS)))
+
     qt_dir = find_qt_dir(args.qt_dir)
     cmake = find_cmake(qt_dir)
     ninja = find_ninja(qt_dir, cmake)
@@ -269,20 +386,65 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     test_env = build_env.copy()
     test_env["QT_QPA_PLATFORM"] = "offscreen"
-    test_cmd = [str(exe)] + list(args.test_filter or [])
+
+    # Use a result file generated by THIS run. Never infer PASS from the process
+    # exit code alone: QtTest can exit 0 with missing/zero test output, and an
+    # absent/unparseable Totals line must fail this runner.
+    result_file = build_dir / "qt-test-results.txt"
+    try:
+        if result_file.exists():
+            result_file.unlink()
+    except OSError as exc:
+        emit("ERROR: cannot remove stale QtTest result file %s: %s" % (result_file, exc))
+        return finish(1, "stale result file removal failed")
+
+    run_started_wall = time.time()
+    filtered_run = bool(args.test_filter)
+    test_cmd = [str(exe), "-o", "%s,txt" % result_file]
+    if filtered_run:
+        test_cmd.extend(expected_tests)
     emit(">>> run: %s (QT_QPA_PLATFORM=offscreen)" % " ".join(test_cmd))
+    emit(">>> QtTest result file: %s" % result_file)
     rc, out, timed_out = run_command(test_cmd, cwd=root, env=test_env, timeout=args.test_timeout)
     if out.strip():
         emit(out.rstrip())
+
+    if not result_file.is_file():
+        emit("ERROR: QtTest result file missing after run: %s (exit=%s, timed_out=%s)" % (result_file, rc, timed_out))
+        emit("       refusing PASS without this run's QtTest result file")
+        return finish(1, "QtTest result file missing")
+
+    try:
+        stat = result_file.stat()
+        result_text = result_file.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        emit("ERROR: cannot read QtTest result file %s: %s" % (result_file, exc))
+        return finish(1, "QtTest result file unreadable")
+
+    if not result_text.strip():
+        emit("ERROR: QtTest result file is empty: %s" % result_file)
+        return finish(1, "QtTest result file empty")
+
+    if result_file.stat().st_mtime < (run_started_wall - 2.0):
+        emit("ERROR: QtTest result file appears stale (mtime older than this run): %s" % result_file)
+        return finish(1, "QtTest result file stale")
+
+    emit("--- QtTest result file (%d bytes) ---" % stat.st_size)
+    emit(result_text.rstrip())
+    emit("--- end QtTest result file ---")
+
     if timed_out or rc != 0:
         emit("<<< tests FAILED (exit=%s, timed_out=%s)" % (rc, timed_out))
         return finish(1, "tests failed")
 
-    passed_count = "?"
-    match = re.search(r"Totals:\s*(\d+)\s+passed,\s*(\d+)\s+failed", out)
-    if match:
-        passed_count = "%s passed, %s failed" % (match.group(1), match.group(2))
-    emit("<<< production C++ Qt tests passed (exit=0; %s)" % passed_count)
+    parsed_ok, parse_error, totals = parse_qt_result_text(result_text, expected_tests)
+    if not parsed_ok:
+        emit("ERROR: %s" % parse_error)
+        emit("       result file: %s" % result_file)
+        return finish(1, "QtTest result parse/verification failed")
+
+    emit("<<< production C++ Qt tests passed (exit=0; %d key tests + %d framework; QtTest Totals: %d passed, %d failed)"
+         % (len(expected_tests), len(FRAMEWORK_TESTS), totals["passed"], totals["failed"]))
     return finish(0, "production C++ tests passed")
 
 

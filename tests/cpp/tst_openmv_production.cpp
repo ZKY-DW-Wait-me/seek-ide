@@ -314,9 +314,11 @@ struct CancelScript
     QByteArray version;
     QByteArray magic;
     std::atomic<bool> answerSync{false};
+    std::atomic<bool> answerFw{true};
     std::atomic<int> frameDumpCount{0};
     std::atomic<int> fwVersionCount{0};
     std::atomic<int> queryStatusCount{0};
+    std::atomic<int> learnMtuCount{0};
 };
 
 std::shared_ptr<FakeSerialDevicePlan> makeCancelPlan(const std::shared_ptr<CancelScript> &script)
@@ -347,7 +349,16 @@ std::shared_ptr<FakeSerialDevicePlan> makeCancelPlan(const std::shared_ptr<Cance
         else if(opcode == __USBDBG_FW_VERSION)
         {
             script->fwVersionCount.fetch_add(1, std::memory_order_acq_rel);
-            device.scheduleBytes(script->version, 0);
+
+            if(script->answerFw.load(std::memory_order_acquire))
+            {
+                device.scheduleBytes(script->version, 0);
+            }
+        }
+        else if(opcode == __USBDBG_LEARN_MTU)
+        {
+            script->learnMtuCount.fetch_add(1, std::memory_order_acq_rel);
+            // Deliberately no reply: exercises learn-MTU failure/cancel paths.
         }
     };
     return plan;
@@ -964,6 +975,122 @@ private slots:
         QVERIFY(version.gotResult);
         QVERIFY(version.result.m_ok);
         QCOMPARE(version.result.m_status, OpenMVPluginSerialPortResultStatus::Ok);
+        QCOMPARE(version.result.m_data, script->version);
+        QVERIFY(port.shutdownThread(1000));
+    }
+
+    // R3 follow-up: even an EMPTY response timeout closed the port after the
+    // command was written; a late reply is still possible, so the next open
+    // must pass the status-marker probe instead of assuming close/open is sync.
+    void emptyResponseTimeoutRequiresStatusMarkerOnReopen()
+    {
+        std::shared_ptr<CancelScript> script = std::make_shared<CancelScript>();
+        script->version = QByteArray::fromHex("3102030405060708090a0b0c");
+        script->magic = QByteArray::fromHex("aabbeeff");
+        script->answerSync.store(false, std::memory_order_release);
+        script->answerFw.store(false, std::memory_order_release);
+
+        std::shared_ptr<FakeSerialDevicePlan> plan = makeCancelPlan(script);
+        OpenMVPluginSerialPort port(150, -1, Q_NULLPTR,
+                                    [plan](const QString &name, QObject *parent) {
+                                        return new FakeSerialDevice(plan, name, parent);
+                                    });
+
+        QString openError;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &openError, 5000), qPrintable(openError));
+
+        const PortCommandResult timedOut = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(fwVersionRequest(), FW_VERSION_RESPONSE_LEN, 0, 0),
+            3000);
+
+        QVERIFY(timedOut.gotResult);
+        QVERIFY(!timedOut.result.m_ok);
+        QCOMPARE(timedOut.result.m_status, OpenMVPluginSerialPortResultStatus::TimedOut);
+        QVERIFY(timedOut.result.m_data.isEmpty());
+        QVERIFY(timedOut.elapsedMs >= 100);
+        QCOMPARE(script->fwVersionCount.load(std::memory_order_acquire), 1);
+
+        // Plain reopen without a marker must be rejected after an empty timeout.
+        QString reopenError;
+        QVERIFY2(!openFakePort(port, QStringLiteral("fake"), &reopenError, 6000),
+                 "reopen after an empty-response timeout was accepted without a status marker");
+        QVERIFY(!reopenError.isEmpty());
+
+        // Marker probe succeeds, then the next read is aligned.
+        script->answerSync.store(true, std::memory_order_release);
+        script->answerFw.store(true, std::memory_order_release);
+        const int queriesBefore = script->queryStatusCount.load(std::memory_order_acquire);
+        QString reopenError2;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &reopenError2, 6000), qPrintable(reopenError2));
+        QVERIFY(script->queryStatusCount.load(std::memory_order_acquire) > queriesBefore);
+
+        const PortCommandResult version = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(fwVersionRequest(), FW_VERSION_RESPONSE_LEN, 0, 0),
+            3000);
+        QVERIFY(version.gotResult);
+        QVERIFY(version.result.m_ok);
+        QCOMPARE(version.result.m_data, script->version);
+        QVERIFY(port.shutdownThread(1000));
+    }
+
+    // R3 follow-up: learn-MTU writes raw probe packets without a normal reply
+    // framing. Cancelling/failing after those writes closes the port, so the
+    // next open must also require the protocol status marker.
+    void learnMtuCancelRequiresStatusMarkerOnReopen()
+    {
+        std::shared_ptr<CancelScript> script = std::make_shared<CancelScript>();
+        script->version = QByteArray::fromHex("4102030405060708090a0b0c");
+        script->magic = QByteArray::fromHex("aabbeeff");
+        script->answerSync.store(false, std::memory_order_release);
+
+        std::shared_ptr<FakeSerialDevicePlan> plan = makeCancelPlan(script);
+        OpenMVPluginSerialPort port(-1, -1, Q_NULLPTR,
+                                    [plan](const QString &name, QObject *parent) {
+                                        return new FakeSerialDevice(plan, name, parent);
+                                    });
+
+        QString openError;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &openError, 5000), qPrintable(openError));
+
+        OpenMVPluginSerialPortCommandResult cancelledResult;
+        bool gotCancelled = false;
+        const QMetaObject::Connection conn = connect(&port, &OpenMVPluginSerialPort::commandResult,
+                                                     this, [&](const OpenMVPluginSerialPortCommandResult &result) {
+                                                         cancelledResult = result;
+                                                         gotCancelled = true;
+                                                     });
+
+        // Empty data + responseLen 4 is the production learn-MTU command form.
+        port.command(OpenMVPluginSerialPortCommand(QByteArray(), 4, 0, 0));
+        QTRY_VERIFY_WITH_TIMEOUT(script->learnMtuCount.load(std::memory_order_acquire) > 0, 3000);
+        port.cancelCurrentCommand();
+        QTRY_VERIFY_WITH_TIMEOUT(gotCancelled, 3000);
+        disconnect(conn);
+
+        QVERIFY(!cancelledResult.m_ok);
+        QCOMPARE(cancelledResult.m_status, OpenMVPluginSerialPortResultStatus::Cancelled);
+
+        // Plain reopen without marker is rejected.
+        QString reopenError;
+        QVERIFY2(!openFakePort(port, QStringLiteral("fake"), &reopenError, 6000),
+                 "reopen after learn-MTU cancellation was accepted without a status marker");
+        QVERIFY(!reopenError.isEmpty());
+
+        // Marker-confirmed reopen is accepted and subsequent framing is aligned.
+        script->answerSync.store(true, std::memory_order_release);
+        const int queriesBefore = script->queryStatusCount.load(std::memory_order_acquire);
+        QString reopenError2;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &reopenError2, 6000), qPrintable(reopenError2));
+        QVERIFY(script->queryStatusCount.load(std::memory_order_acquire) > queriesBefore);
+
+        const PortCommandResult version = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(fwVersionRequest(), FW_VERSION_RESPONSE_LEN, 0, 0),
+            3000);
+        QVERIFY(version.gotResult);
+        QVERIFY(version.result.m_ok);
         QCOMPARE(version.result.m_data, script->version);
         QVERIFY(port.shutdownThread(1000));
     }

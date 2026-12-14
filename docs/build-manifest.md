@@ -460,8 +460,8 @@ License-related observations / gaps:
   camera registration; see §7.3.
 - **Protocol/timeout/frame-assembly tests:** covered offline by (a) the
   pure-Python reference model in `tests/` (45 cases; model only, not production
-  C++) and (b) the production C++ Qt Test target in `tests/cpp/` (17 functional
-  tests; QtTest Totals 19 including init/cleanup; compiles real
+  C++) and (b) the production C++ Qt Test target in `tests/cpp/` (20 functional
+  tests; QtTest Totals 22 including init/cleanup; compiles real
   transport/IO/decoder/shutdown gate/connect open flow with fake devices, no
   hardware). Zero findings there does not replace hardware acceptance.
 
@@ -515,12 +515,12 @@ build disables firmware update/recovery and camera registration (see §3.5).
 3. **Offline protocol/unit tests and static checks:**
    - `python scripts\verify.py` — lint (ruff + cppcheck), pure-Python reference
      model (`tests/run_tests.py`, 45 cases), and the production C++ Qt Test
-     target (`tests/cpp`, 17 functional tests / QtTest Totals 19;
+     target (`tests/cpp`, 20 functional tests / QtTest Totals 22;
      `--skip-cpp-tests` if no Qt toolchain).
    - `python scripts\cpp_tests.py` builds `tests/cpp` and runs it with
      `QT_QPA_PLATFORM=offscreen`; it requires **this run's**
      `build/tests-cpp/qt-test-results.txt`, verifies the `Totals:` line and that
-     all 17 key tests + `initTestCase`/`cleanupTestCase` actually PASS, and
+     all 20 key tests + `initTestCase`/`cleanupTestCase` actually PASS, and
      FAILs on missing/unparseable results or missing key tests (N2 logic; key
      list follows N1 follow-up tests). Log: `build/lint/cpp-tests.log`; negative
      checks: `build/n2-neg-*.log`.
@@ -549,7 +549,7 @@ its output/log is retained. Items without hardware or a run log are
    by `SKIP_PCH` on the app target — and 9 OpenMV plugin warnings cleared by the
    follow-up fixes). The R1–R4 rebuild and installer completed with exit 0 and
    `0` warning / `0` error lines in
-   `canmv_ide/build/make-final-n1c.log`; artifacts, checksums and test
+   `canmv_ide/build/make-final-n1d.log`; artifacts, checksums and test
    evidence are in §10 and `docs/fix-report.md`. This is a **candidate build**,
    not a stable release; actual UI and hardware acceptance remains **BLOCKED**
    (no board/firmware in this environment).
@@ -597,6 +597,7 @@ Commits (independent per review item; details in `docs/fix-report.md`):
 | N1 follow-up 1: per-attempt open result binding | `05bdb8db` | `d0098cd` |
 | N1 follow-up 2: probe reason + one-shot authorization | `0ac97ce3` | `64d0c81` |
 | N1 lint: open-flow member initializers | `5fb5da74` | `c643add` |
+| N1 follow-up 3: open request ids + single in-flight | `2164036b` | `c072006` |
 | N2 strict QtTest result-file verification | — | `75bb5ec` |
 | N1 follow-up/N2 docs + final candidate build | — | commit containing this section |
 
@@ -606,15 +607,15 @@ Command (run from `canmv_ide/` with default environment; toolchain auto-detected
 python make.py --no-sign-application --no-sign-installer
 ```
 
-Result: **exit 0**; full log `build/make-final-n1c.log`
-(1469 lines, 0 `warning:` lines, 0 `error:` lines). The build tree was installed to
+Result: **exit 0**; full log `build/make-final-n1d.log`
+(1465 lines, 0 `warning:` lines, 0 `error:` lines). The build tree was installed to
 `build/install` (Qt runtime deployed), archived and packaged with IFW.
 
 | Artifact | Size | SHA-256 |
 |---|---:|---|
-| `build/canmv-ide-windows-4.0.9.exe` | `194.47` MB | `5281FF7B36E2157A511B412D90A61C0115C0299BD0B1EDF8E838937194E7B80C` |
-| `build/canmv-ide-windows-4.0.9-installer-archive.7z` | `162.70` MB | `889DBC66A485F609C4C0A02CBB841F7A21338C88D9E4FDCF254B4B60B48DEE73` |
-| `build/lib/qtcreator/plugins/libOpenMV.dll` (also in `build/install`) | `5.60` MB | `6E4291FB5CC3F1A56BF7E33831C89784836D7084EA97565BE43A4D5996610115` |
+| `build/canmv-ide-windows-4.0.9.exe` | `194.49` MB | `48A29096CB1F00C4795A334E1008E2776A60D4C1DCCA184C64DDC6B672BA453E` |
+| `build/canmv-ide-windows-4.0.9-installer-archive.7z` | `162.72` MB | `3209DE586679848CE944CA772951A43BFF20A04A39993302A835EFEFB64C9457` |
+| `build/lib/qtcreator/plugins/libOpenMV.dll` (also in `build/install`) | `5.61` MB | `A264FC49F5C9437501E1DB7CA1AA5BAFCC6E1108DCCAA97A7A82C5EEC50E420A` |
 
 Smoke test (no board): `build\install\bin\canmvide.exe -list_ports` with a
 minimal PATH (`C:\Windows\System32;C:\Windows`) — exit 0, empty stdout/stderr.
@@ -629,8 +630,8 @@ Verification (logs in `build/lint/`; details in `docs/fix-report.md`):
     cleaned per instruction, no new suppression);
   - Python reference model: 45/45 (model only; **not production C++**; its drain
     assumptions predate R3);
-  - production C++ Qt Tests (`tests/cpp`): **17 functional tests pass**
-    (QtTest `Totals: 19 passed, 0 failed` incl. init/cleanup; real
+  - production C++ Qt Tests (`tests/cpp`): **20 functional tests pass**
+    (QtTest `Totals: 22 passed, 0 failed` incl. init/cleanup; real
     transport/IO/decoder + `OpenMVShutdownGate` + `OpenMVConnectOpenFlow` driven
     via fake transports; no hardware). N2 strict runner requires this run's
     result file; negative cases (unknown filter, no result file, garbage result,
@@ -649,14 +650,23 @@ Verification (logs in `build/lint/`; details in `docs/fix-report.md`):
   recovery; write failure, transport loss and cancellation fail and consume the
   authorization (`armedLegacyRecoveryProbeWriteFailureDoesNotOpen`,
   `armedLegacyRecoveryCancelDuringProbeDoesNotOpen`, `build/n1b-runner.log`).
+- N1 follow-up 3: open requests are tagged with a process-wide monotonic id and
+  strictly single-in-flight. A wait-budget timeout keeps waiting up to the
+  settle window for the same operation instead of retrying; late success/failure
+  is used only for the matching request; an unresolved open fails without
+  queuing another open or handshaking; a later flow waits for a still-running
+  prior open and ignores its stale result. Tests: late success, late failure
+  (retry only after first completes), and outliving the settle window with a
+  second flow ignoring the stale request (`build/n1c-test.log`,
+  `build/n1c-full-test.log`, `build/n1c-runner.log`).
 - Repair-before/after evidence: `build/r1-test-prefix.log` (R1 starvation
   reproduced before fix), `build/r3-test-prefix.log` (R3 late-tail test fails
   against R2 serial code), `build/r3b-test-prefix.log` (R3 follow-up empty-
   timeout/learn-MTU tests fail against the first R3 code), then
   `build/r1-test-pass.log`, `build/r2-test.log`, `build/r3-test.log`,
   `build/r3b-test.log`, `build/r4-test.log`, `build/n1-test.log`,
-  `build/n1a-runner.log`, `build/n1b-runner.log`, `build/n2-runner-pass.log`,
-  `build/lint/cpp-tests.log`.
+  `build/n1a-runner.log`, `build/n1b-runner.log`, `build/n1c-runner.log`,
+  `build/n2-runner-pass.log`, `build/lint/cpp-tests.log`.
 - Baseline probe against `47e7d55` still reproduces exactly the S01
   `uninitMemberVar` warning (1 warning, expected FAIL) and the 3 reviewed
   suppressions do not hide it.
@@ -672,10 +682,14 @@ firmware without `QUERY_STATUS` is explicitly **unverified**; reconnect or
 power-cycle alone is not treated as proof, the one-shot authorization is
 consumed at the start of each `open()`, and only a `NoMarker` probe with the
 port still open and not cancelled may fall back; probe write failure, transport
-loss and cancellation return failure. The connect control flow is tested via
-`OpenMVConnectOpenFlow` + fake devices; actual dialog clicks and real USB
-driver failures remain for GUI/real-board acceptance. Remaining nested-event-
-loop reentrancy risks are documented in `docs/fix-report.md` §5/§8.
+loss and cancellation return failure. Open requests are identity-tagged and
+strictly single-in-flight: a wait-budget timeout waits for the same operation
+within the settle window instead of queuing a retry; unresolved opens fail
+without a queued reopen; stale results from older requests are ignored. The
+connect control flow is tested via `OpenMVConnectOpenFlow` + fake devices;
+actual dialog clicks, a permanently stuck real USB open and real driver timing
+remain for GUI/real-board acceptance. Remaining nested-event-loop reentrancy
+risks are documented in `docs/fix-report.md` §5/§8.
 
 Still **not run / BLOCKED**: real-board connect/preview/stop/disconnect/exit
 tests, I/O integrity and reconnect stress, firmware validation of the 0x8D

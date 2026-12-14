@@ -117,12 +117,12 @@ git submodule update --init --recursive
 
 # Current candidate submodule commit (verify it matches the outer commit's gitlink):
 git submodule status
-# 5fb5da7441a7f25c048b681e5a788318ffb379c6 qt-creator (detached at N1 follow-up + lint)
+# 2164036b3cacec4ef7cecd434884c1a51a77dfcd qt-creator (detached at N1 follow-up 3)
 ```
 
 The **Baseline** table below records the original T00 pin (`47e7d55`); the
 current candidate adds S01–S09 + R1–R4 + R3 follow-up + N1/N1 follow-up + N2
-(`5fb5da74`).
+(`2164036b`).
 
 The `qt-creator` submodule is required: `make.py` reads the IDE version from
 `qt-creator/cmake/QtCreatorIDEBranding.cmake` and configures the build from
@@ -323,7 +323,7 @@ target but does not build the IDE):
 git submodule status                              # submodule at pinned commit
 python scripts\verify.py                          # lint + Python model + production C++ Qt Tests
 python scripts\verify.py --skip-cpp-tests         # no Qt toolchain: skip C++ test build
-python scripts\cpp_tests.py                       # only build/run tests/cpp (17 functional tests; Totals 19)
+python scripts\cpp_tests.py                       # only build/run tests/cpp (20 functional tests; Totals 22)
 python tests\run_tests.py                         # only the 45-case Python reference model
 python -m py_compile make.py                      # build-script syntax
 python make.py --help                             # CLI compatibility
@@ -343,13 +343,13 @@ are recorded in [`docs/fix-report.md`](docs/fix-report.md). In short:
 
 - `tests/` (45 cases) is a **pure-Python reference model**; it does not load Qt
   or production C++ and is **not** a production regression gate.
-- `tests/cpp/` (17 functional test functions; QtTest totals 19 passed including
+- `tests/cpp/` (20 functional test functions; QtTest totals 22 passed including
   `initTestCase`/`cleanupTestCase`) compiles the production transport / IO
   parser / decoder / shutdown gate / connect open flow and drives them through
   fake transports; it is the R1–R4 + R3 follow-up + N1/N1 follow-up regression
   suite, but still not hardware acceptance. `scripts/cpp_tests.py` requires
   **this run's QtTest result file** (`build/tests-cpp/qt-test-results.txt`) and
-  verifies Totals plus all 17 key tests actually PASS; missing/unparseable
+  verifies Totals plus all 20 key tests actually PASS; missing/unparseable
   Totals or missing key tests FAIL the run.
 - Shutdown has **no hard upper bound**: `OpenMVShutdownGate` delays completion
   until every owned worker thread has actually exited and shows a notice after
@@ -375,9 +375,14 @@ are recorded in [`docs/fix-report.md`](docs/fix-report.md). In short:
   later written-then-closed failure re-requires sync. Upgrading the firmware is
   recommended.
 - The connect open/retry/recovery control flow is the production
-  `OpenMVConnectOpenFlow` class: every open attempt owns its `openResult`
-  binding and local error capture, and phase-1 (post-confirmation) failures
-  return their original error and never proceed to the handshake.
+  `OpenMVConnectOpenFlow` class: every open request is identity-tagged and
+  strictly single-in-flight. A wait-budget timeout does **not** retry or queue
+  another open; the flow keeps waiting up to the settle window for the same
+  in-flight operation, uses its late result only if the request id matches, and
+  fails without queuing a new open (and without handshaking) if it never
+  settles. A later flow waits for any still-running prior open and ignores its
+  stale result. Phase-1 (post-confirmation) failures return their original error
+  and never proceed to the handshake.
 
 ## Project constraints
 

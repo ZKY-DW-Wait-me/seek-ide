@@ -115,9 +115,9 @@ python tests\run_tests.py
   运行并把结果文件内容写入日志；**只从本次结果文件判断 PASS**。结果文件缺失/为空/过期、
   `Totals:` 行缺失或不可解析、failed/skipped/blacklisted 非 0、任一关键功能测试未实际出现
   `PASS`、或 passed 数量与“关键测试数 + initTestCase/cleanupTestCase”不一致，均 FAIL。
-  当前 17 个关键功能测试 + 2 个框架用例 = `Totals: 19 passed`（关键清单含 N1 follow-up 的
-  connect 控制流程、探测写失败、探测取消三项）。
-- `--test-filter` 只允许 17 个关键测试名；过滤运行时只执行所选测试，并要求所选测试 + 框架测试
+  当前 20 个关键功能测试 + 2 个框架用例 = `Totals: 22 passed`（关键清单含 N1 follow-up 的
+  connect 控制流程、探测写失败、探测取消、迟到成功、迟到失败、超 settle 窗口六项）。
+- `--test-filter` 只允许 20 个关键测试名；过滤运行时只执行所选测试，并要求所选测试 + 框架测试
   全部 PASS（未知名称 exit 2；不允许 0 用例被当成 PASS）。
 - 统一日志 `build/lint/cpp-tests.log`（含 configure/build/run 命令、完整 QtTest 结果文件与校验结论）。
 - 退出码：`0` 通过；`1` 构建或测试失败/结果文件缺失或校验失败；`2` 缺少工具链或非法参数/过滤名。

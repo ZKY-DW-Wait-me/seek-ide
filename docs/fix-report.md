@@ -22,6 +22,7 @@
 | N1 follow-up 1 | `05bdb8db` | `d0098cd` | 连接控制流程每次打开独立绑定结果；第二阶段失败保留原始错误、不进入握手 |
 | N1 follow-up 2 | `0ac97ce3` | `64d0c81` | 探测失败分类；仅 `NoMarker` 可走 legacy；授权一次性消费；探测写失败/取消必须失败 |
 | N1 lint | `5fb5da74` | `c643add` | 为 `OpenMVConnectOpenFlow` 结果/尝试成员补默认初始化；无行为变化 |
+| N1 follow-up 3 | `2164036b` | `c072006` | open 请求编号 + 严格单次在途；超时不重试/不排队；迟到成功/失败隔离；无排队重开 |
 | N2 | （未改生产代码） | `75bb5ec` | `cpp_tests.py` 强制使用本次 QtTest 结果文件并核对关键用例，缺失/解析失败/用例缺失均 FAIL |
 
 - 本轮所有提交均为本地提交，未 `git push`。
@@ -93,7 +94,7 @@
   - `FakeIoTransport`：信号级 fake（inert transport shell，无工作线程），驱动真实 `OpenMVPluginIO` + `OpenMVFrameDecoder`。
   - `FakeSerialDevice`：字节级 fake（transport factory 注入），驱动真实串口 worker 的读取/超时/取消/重同步逻辑；支持阻塞 `open()` 以测试超预算关闭。
 - `scripts/cpp_tests.py`：自动发现 Qt/CMake/Ninja/MinGW，构建并以 `QT_QPA_PLATFORM=offscreen` 运行，日志 `build/lint/cpp-tests.log`；`verify.py` 默认三阶段：lint → Python 参考模型 → 生产 C++ Qt Test（可 `--skip-cpp-tests`）。
-- 当前 17 个功能测试函数（QtTest 输出 `Totals: 19 passed`，含 `initTestCase`/`cleanupTestCase`）：
+- 当前 20 个功能测试函数（QtTest 输出 `Totals: 22 passed`，含 `initTestCase`/`cleanupTestCase`）：
   - R1：`continuousInputStillDisplaysCompletedFrame`、`staleEpochResultIsDropped`
   - R2：`shutdownGateWaitsForUncooperativeWorker`、`shutdownGateCompletesAsynchronouslyWhenIdle`、`overBudgetSerialWorkerDefersShutdownUntilThreadStops`、`overBudgetDecoderDefersShutdownUntilThreadStops`
   - R3：`lateFrameTailAfterDrainWindowIsResynchronized`、`resyncFailureClosesPortAndReopenRequiresStatusMarker`
@@ -101,9 +102,10 @@
   - R4：`learnedMtuMultiChunkFrameRoundTrip`、`oversizedFrameChunkCountIsRejectedBeforeAnyDump`、`cancelledCommandClosesPortAndNextOpenRequiresMarker`
   - N1：`unsupportedMarkerRequiresExplicitLegacyRecovery`
   - N1 follow-up：`connectOpenFlowSecondPhaseFailurePreservesError`、`armedLegacyRecoveryProbeWriteFailureDoesNotOpen`、`armedLegacyRecoveryCancelDuringProbeDoesNotOpen`
+  - N1 follow-up 3：`lateOpenSuccessAfterAttemptTimeoutDoesNotRetryOrReopen`、`lateOpenFailureRetriesOnlyAfterFirstCompletes`、`openBeyondSettleWindowFailsWithoutQueuingOrStaleReopen`
 - 范围声明：Python 45 项仍是参考模型；`tests/README.md` 已明确它**不是生产 C++/Qt 回归**，且其旧 drain 与旧 R1 mailbox 语义落后于生产；生产 C++ 以 `tests/cpp/` 为准。`tests/usbdbg_model.py` 的相关注释也已标明“历史 R1 前行为，不代表生产”。
-- 严格 runner（N2）：`scripts/cpp_tests.py` 必须读取本次 `qt-test-results.txt`，核验 Totals 与 17 个关键测试实际 PASS；缺失/解析失败/关键测试缺失均 FAIL（N2 逻辑未改，仅清单随 N1 follow-up 增至 17）。
-- 证据：`build/r4-test.log`（历史 R4：Totals 13）、`build/r3b-test.log`（历史 follow-up：Totals 15）、`build/r3b-test-prefix.log`、`build/n1-test.log`（N1：Totals 16）、`build/n1a-test.log` / `build/n1a-runner.log`（15 key → 17）、`build/n1b-test.log` / `build/n1b-runner.log`（17 key + 2 framework = Totals 19）、`build/n2-neg-*.log`（N2 负面用例）、`build/lint/cpp-tests.log` 与最终 verify 日志（PASS）。
+- 严格 runner（N2）：`scripts/cpp_tests.py` 必须读取本次 `qt-test-results.txt`，核验 Totals 与 20 个关键测试实际 PASS；缺失/解析失败/关键测试缺失均 FAIL（N2 逻辑未改，仅清单随 N1 follow-up 增至 20）。
+- 证据：`build/r4-test.log`（历史 R4：Totals 13）、`build/r3b-test.log`（历史 follow-up：Totals 15）、`build/r3b-test-prefix.log`、`build/n1-test.log`（N1：Totals 16）、`build/n1a-test.log` / `build/n1a-runner.log`（15 key → 17）、`build/n1b-test.log` / `build/n1b-runner.log`（17 key + 2 framework = Totals 19）、`build/n1c-test.log` / `build/n1c-full-test.log` / `build/n1c-runner.log`（20 key + 2 framework = Totals 22）、`build/n2-neg-*.log`（N2 负面用例）、`build/lint/cpp-tests.log` 与最终 verify 日志（PASS）。
 
 ### N1 — 不支持 QUERY_STATUS 的旧固件恢复策略
 
@@ -146,9 +148,35 @@
 - 新增测试：
   - `armedLegacyRecoveryProbeWriteFailureDoesNotOpen`：fake 设备对 `QUERY_STATUS` 写返回 `-1` → open 失败、错误含 `probe failed` / `legacy recovery was not used` / `authorization was consumed`、未标记 legacy 成功、`syncRequired` 保持；不重新授权时普通 open 仍失败；显式重新 arming 后才允许一次 legacy 打开。
   - `armedLegacyRecoveryCancelDuringProbeDoesNotOpen`：探测请求发出后调用 `cancelCurrentCommand()` → open 失败、错误含 `cancelled` / `legacy recovery was not used` / `authorization was consumed`、未标记 legacy 成功；后续普通 open 确实重新发探测（取消标志已清）并因无标记失败；显式重新 arming 后允许一次 legacy 打开。
-- 回归测试名称已同步进 `cpp_tests.py` 关键清单（现 17 个功能测试，QtTest Totals 19）；N2 的校验逻辑保持不变。
+- 回归测试名称已同步进 `cpp_tests.py` 关键清单（该提交时为 17 个功能测试 / Totals 19；N1 follow-up 3 后为 20 / Totals 22）；N2 的校验逻辑保持不变。
 
 - 证据：`build/n1a-test.log`、`build/n1a-runner.log`（15 key + 2 framework = 17）、`build/n1b-test.log`、`build/n1b-runner.log`（17 key + 2 framework = 19）；`build/tests-cpp/qt-test-results.txt`。
+
+### N1 follow-up 3 — 打开操作的超时／迟到结果隔离
+
+**问题**：`attemptOpen()` 超时后仅断开本次 `openResult` 连接，但 worker 中尚未完成的 `open()` 仍在执行；`run()` 随即重试会向同一 worker 排队第二次打开。旧 `open()` 完成后发出的无编号 `openResult` 可能被第二次尝试误当成自己的结果；旧打开也可能在后续会话建立后继续改变端口状态。
+
+**修复**（子模块 `2164036b`，外层 `c072006`）：
+
+- 串口打开请求加入身份与生命周期状态：
+  - `OpenMVPluginSerialPort::openForRequest(portName, requestId)` / `openResultForRequest(error, requestId)`；旧 `open()` / `openResult()` 仅保留给 legacy（requestId=0）调用者，request-tagged 打开只发 tagged 结果，旧尝试的结果不会进入新尝试的接收器。
+  - `OpenMVPluginSerialPort::isOpenInFlight()`（共享原子状态，`openImpl` 入口置位、`qScopeGuard` 在**所有返回路径**清除）。
+- `OpenMVConnectOpenFlow` 采用**请求编号 + 严格单次在途**：
+  - 每次尝试使用**进程级单调递增**的 requestId（不随 flow 实例重置；测试中先发现“新 flow 的 requestId 从 1 重新开始，恰好与旧 flow 的迟到 requestId=1 冲突”，已改为全局单调编号）。
+  - 只接受 requestId 匹配的 `openResultForRequest`；其他编号的结果只记录并忽略。
+  - **等待预算到期后不再断开重试**：继续等待同一在途请求完成，最多再等 `operationSettleTimeoutMs`（连接 UI 传 5000ms；测试可配置更短）。迟到成功/失败作为这一次尝试的真实结果使用；若等待期间操作者取消，迟到的成功转为 `Aborted`，由调用方关闭端口而不是进入握手。
+  - 若等待+回收窗口结束仍无匹配结果：返回 `Failed`（错误明确“仍在运行 / 未排队新打开 / 未建立会话”），**不重试、不排队新 open、不进入握手**。
+  - 开始新尝试前检查 `isOpenInFlight()`：若前一次（例如更早 flow 放弃的）打开仍在执行，先等待其结束（同一 settle 窗口）；仍未结束则直接失败，不排队新 open。后续 flow 在旧操作结束后才发自己的请求，并只认自己的 requestId；旧结果被忽略，旧操作不可能在新会话建立后再次改动端口。
+- 授权/旧固件恢复逻辑不变：仅 `NoMarker` 可降级，授权在 `open()` 开头一次性消费。
+- `connectClicked()` 仅把 settle 窗口设为 5000ms；UI 流程不变。
+
+**回归测试**（fake 设备；`FakeSerialDevicePlan::failNextOpenAttempts` 用于让第一次生产打开尝试的两次 transport open 都失败）：
+
+1. `lateOpenSuccessAfterAttemptTimeoutDoesNotRetryOrReopen`：open 延迟 350ms、等待预算 120ms、settle 2000ms → 迟到的**成功**仅作为同一请求结果接受；flow 耗时 ≥320ms（未提前返回/握手）、openCount=1、无命令写入；再等待 250ms 仍无排队重开。
+2. `lateOpenFailureRetriesOnlyAfterFirstCompletes`：第一次生产打开（两次 300ms transport open）失败，第二次成功；仅当第一次结果到达后才重试，第二次同样迟到成功被正确接受；耗时 ≥850ms、openCount=3（2+1）、无命令写入；再等待 250ms 无额外重开。
+3. `openBeyondSettleWindowFailsWithoutQueuingOrStaleReopen`：open 延迟 600ms、等待 100ms + settle 100ms → 第一个 flow 返回 `Failed`，错误含 `still running` / `No new open was queued`，openCount=1；立即启动第二个 flow：它等待旧 open 结束后才发新请求，日志显示 `ignoring stale open result for request 4 while waiting for request 5`，最终成功且 openCount=2；再等待 300ms 仍为 2。
+- 证据：`build/n1c-test.log`（3 项新测试）、`build/n1c-full-test.log`（QtTest `Totals: 22 passed`）、`build/n1c-runner.log`（20 key + 2 framework = 22）；lint `build/n1c-lint.log`（16 文件 0 error/0 warning/20 advisory）。
+- 限制：真实驱动若永久卡在 `open()`，第一个 flow 会在 settle 窗口后失败且不排队新 open；该 worker 操作仍可能稍后完成，后续 flow 会等待并忽略其旧结果。真实 USB 驱动下的超时/迟到时序、UI 对话框点击仍待实机/完整 GUI 验收。完整 GUI 当前 settle 窗口为 5s，期间用户可观察“正在连接”提示；取消逻辑在迟到成功时走 `Aborted` 关闭端口。
 
 ### N2 — `cpp_tests.py` 结果文件严格校验
 
@@ -197,8 +225,9 @@ python scripts\verify.py
 | N2 负面：未知过滤 / 无结果文件 / 垃圾结果 / 缺关键用例 | 全部 FAIL（exit 2 / 1 / 1 / 1），不再误报 PASS | `build/n2-neg-*.log` |
 | N1 follow-up 1（连接控制流程） | 新回归 `connectOpenFlowSecondPhaseFailurePreservesError`：用户拒绝 → `CancelledByUser`；确认后阶段 2 失败 → `Failed` 且保留原始 `fake transport error`，未进入握手 | `build/n1a-test.log`、`build/n1a-runner.log` |
 | N1 follow-up 2（探测原因 + 授权清理） | 新增写失败/取消两项：均失败、未标记 legacy 成功、`syncRequired` 保持、授权消费；重新 arming 后才允许 legacy | `build/n1b-test.log`、`build/n1b-runner.log` |
-| 最终 `cpp_tests.py` | PASS，严格校验本次结果文件；QtTest `19 passed / 0 failed`（17 功能 + init/cleanup） | `build/lint/cpp-tests.log` |
-| 最终 `verify.py` | PASS：lint 0 error/0 warning，Python 模型 45/45，生产 C++ 17 个功能测试全过（Totals 19） | `build/lint/verify.log`、`build/n1followup-final-verify-stdout.log` |
+| N1 follow-up 3（超时/迟到结果隔离） | 3 项新回归：迟到成功不重试不重开；迟到失败完成后才重试；超出 settle 窗口失败且不排队，后续 flow 等待并忽略旧 requestId | `build/n1c-test.log`、`build/n1c-runner.log` |
+| 最终 `cpp_tests.py` | PASS，严格校验本次结果文件；QtTest `22 passed / 0 failed`（20 功能 + init/cleanup） | `build/lint/cpp-tests.log` |
+| 最终 `verify.py` | PASS：lint 0 error/0 warning，Python 模型 45/45，生产 C++ 20 个功能测试全过（Totals 22） | `build/lint/verify.log`、`build/n1d-final-verify-stdout.log` |
 
 注：N1 follow-up 后 lint 的 cppcheck 统计为 16 个改动 C++ 文件、**0 error / 0 warning / 20 performance advisory**（`useInitializationList=13, passedByValue=5, postfixOperator=2`；新增项来自 N1 新代码的风格建议，按指令暂不清理；未新增 suppression）。Python ruff 7 个文件 0 error。
 
@@ -209,14 +238,14 @@ cd D:\vscode\project_canmv_ide\canmv_ide
 python make.py --no-sign-application --no-sign-installer
 ```
 
-- 结果：**exit 0**；日志 `build/make-final-n1c.log`；1469 行，0 条 `warning:`，0 条 `error:`。
-- 产物（N1 follow-up 后重新构建，未签名）：
+- 结果：**exit 0**；日志 `build/make-final-n1d.log`；1465 行，0 条 `warning:`，0 条 `error:`。
+- 产物（N1 follow-up 3 后重新构建，未签名）：
 
 | 产物 | 大小 | SHA-256 |
 |---|---:|---|
-| `build/canmv-ide-windows-4.0.9.exe` | `194.47` MB | `5281FF7B36E2157A511B412D90A61C0115C0299BD0B1EDF8E838937194E7B80C` |
-| `build/canmv-ide-windows-4.0.9-installer-archive.7z` | `162.70` MB | `889DBC66A485F609C4C0A02CBB841F7A21338C88D9E4FDCF254B4B60B48DEE73` |
-| `build/lib/qtcreator/plugins/libOpenMV.dll`（安装树同） | `5.60` MB | `6E4291FB5CC3F1A56BF7E33831C89784836D7084EA97565BE43A4D5996610115` |
+| `build/canmv-ide-windows-4.0.9.exe` | `194.49` MB | `48A29096CB1F00C4795A334E1008E2776A60D4C1DCCA184C64DDC6B672BA453E` |
+| `build/canmv-ide-windows-4.0.9-installer-archive.7z` | `162.72` MB | `3209DE586679848CE944CA772951A43BFF20A04A39993302A835EFEFB64C9457` |
+| `build/lib/qtcreator/plugins/libOpenMV.dll`（安装树同） | `5.61` MB | `A264FC49F5C9437501E1DB7CA1AA5BAFCC6E1108DCCAA97A7A82C5EEC50E420A` |
 
 ### 4.3 冒烟测试（无板）
 
@@ -230,9 +259,9 @@ python make.py --no-sign-application --no-sign-installer
 3. **Start/Stop 不是完整异步状态机**：当前仍是同步控制流程 + 有界 wait helper（队列/状态/停止确认/文本 drain/预览排空 + 4s 控制流预算），并轮询 `m_shuttingDown`；不是任务书意义上的完整异步状态机。仍存在嵌套 `QEventLoop` 的事件重入风险：模态对话框、`processEvents`/定时器、用户再次触发操作、关机与操作的交叉回调等；`m_working`/重试守卫/超时/`m_ignoreStaleScriptRunning` 只是降低风险，未消除。实机与人工关闭测试 BLOCKED。
 4. **`-auto_update`/`-auto_erase`/`-form_key` 是行为变化**：本 K230 构建显式禁用 bootloader/DFU/固件更新与相机注册；这些参数仅解析并警告，走普通连接；不是“功能已修复”。
 5. **T02**：官方 `kendryte/canmv-vscode-extension` 已提供；本轮是路线/范围选择（继续旧 IDE 路线），未做 T02 对比/迁移，不作为技术性 BLOCKED 借口。
-6. **Python 模型 vs 生产 C++**：45 项 Python 模型仍保留 R3 之前的 drain/abortOkay 假设与 R1 之前的 mailbox 假设，不能写成生产协议回归通过；权威离线回归为 17 个生产 C++ Qt Test 功能函数（QtTest Totals 19，含 init/cleanup），但仍不是实机验收。N2 起 `cpp_tests.py` 不再仅凭退出码/Totals 可选正则判定 PASS，必须核验本次结果文件与关键用例清单。
+6. **Python 模型 vs 生产 C++**：45 项 Python 模型仍保留 R3 之前的 drain/abortOkay 假设与 R1 之前的 mailbox 假设，不能写成生产协议回归通过；权威离线回归为 20 个生产 C++ Qt Test 功能函数（QtTest Totals 22，含 init/cleanup），但仍不是实机验收。N2 起 `cpp_tests.py` 不再仅凭退出码/Totals 可选正则判定 PASS，必须核验本次结果文件与关键用例清单。
 7. **旧固件恢复（N1）**：不支持 `QUERY_STATUS (0x8D)` 的旧固件在 `syncRequired` 置位后，普通重开保持失败与 `syncRequired`；仅重新插拔/上电不被当作同步证明。唯一继续路径是操作者显式确认“已给板子断电重启”的未验证 legacy recovery；授权在每次 `open()` 开头即消费（一次性），且只有探测结果为 `NoMarker`（探测已写出、端口有效、未取消、未超丢弃上限）时才允许降级；探测写失败、端口丢失、取消均返回失败。会话明确标为未验证、可能读到旧数据；推荐升级固件。UI 与日志均给出此说明。
-8. **连接控制流（N1 follow-up 1）**：每次打开尝试独立绑定 `openResult` 并清理连接；阶段 1 失败保留原始错误并返回 `Failed`，不会进入握手。该控制流由生产类 `OpenMVConnectOpenFlow` + fake 设备 Qt Test 覆盖；`connectClicked()` 的对话框展示与桥接仍仅构建/审阅验证，未自动化点击。
+8. **连接控制流（N1 follow-up 1/3）**：每次打开尝试独立绑定结果并清理连接；阶段 1 失败保留原始错误并返回 `Failed`，不会进入握手。open 请求使用进程级单调 requestId + 严格单次在途：等待预算到期不重试，而是继续等待同一在途操作（settle 窗口）；迟到结果按 requestId 归属；超出 settle 窗口则失败且不排队新 open；后续 flow 会等待仍在执行的旧 open 并忽略其旧 requestId。该控制流由生产类 `OpenMVConnectOpenFlow` + fake 设备 Qt Test 覆盖；`connectClicked()` 的对话框展示与桥接仍仅构建/审阅验证，未自动化点击。真实驱动若永久卡在 open，第一个 flow 会在 settle 窗口后失败，旧 worker 操作仍可能稍后完成（后续 flow 会等待/忽略，不误用）。
 
 ## 6. 修改文件与提交
 
@@ -246,6 +275,7 @@ python make.py --no-sign-application --no-sign-installer
 - N1 follow-up 1（子模块 `05bdb8db`）：新增 `openmvconnectopenflow.{h,cpp}`（每次尝试独立绑定/清理 `openResult`、阶段 0→确认→阶段 1 控制流）、`openmvpluginconnect.cpp`（委托 flow + 对话框回调）、`CMakeLists.txt`；外层 `d0098cd`：`tests/cpp/CMakeLists.txt`、`tst_openmv_production.cpp`（`connectOpenFlowSecondPhaseFailurePreservesError`）、`fakes/fakeserialdevice.{h,cpp}`（atomic `failOpen`）、`scripts/cpp_tests.py`（关键清单 15）。
 - N1 follow-up 2（子模块 `0ac97ce3`）：`openmvpluginserialport.{h,cpp}`（`SyncProbeResult` 四态、仅 `NoMarker` 可降级、`open()` 开头消费授权、写失败/取消错误）；外层 `64d0c81`：`tst_openmv_production.cpp`（写失败/取消两项测试）、`fakes/fakeserialdevice.{h,cpp}`（`failQueryStatusWrite`）、`scripts/cpp_tests.py`（关键清单 17）。
 - N1 lint（子模块 `5fb5da74`，外层 `c643add`）：`openmvconnectopenflow.h` 成员默认初始化（cppcheck 0 warning；无行为变化）。
+- N1 follow-up 3（子模块 `2164036b`）：`openmvpluginserialport.{h,cpp}`（`openForRequest`/`openResultForRequest`、`openInFlight`/`isOpenInFlight`、legacy 结果隔离）、`openmvconnectopenflow.{h,cpp}`（全局 requestId、超时后继续等待同一在途操作、严格单次在途、迟到结果/取消/unresolved 处理）、`openmvpluginconnect.cpp`（settle 窗口 5000ms）；外层 `c072006`：`tst_openmv_production.cpp`（3 项新测试）、`fakes/fakeserialdevice.{h,cpp}`（`failNextOpenAttempts`）、`scripts/cpp_tests.py`（关键清单 20）。
 - N2（外层 `75bb5ec`）：`scripts/cpp_tests.py`（本次 QtTest 结果文件、Totals/关键用例/精确 passed 校验、过滤名校验、失败即非零）；N1 follow-up 仅更新其关键测试清单，未改校验逻辑。
 - 最终文档/构建记录：本报告所在提交（含 N1 follow-up/N2 文档、测试计数与最新构建哈希）。
 - 未纳入版本控制：`build/`（日志与产物）、`FromGPT/`（仓库外）。
@@ -254,6 +284,7 @@ python make.py --no-sign-application --no-sign-installer
 
 - **实机全部项（无 K230 板/固件）**：连接/握手、预览、Start/Stop、断开/Reset、重连、文件保存校验、退出残留、100 次连断、bootloader/DFU/firmware 刷写、erase、bricked 恢复、相机注册 — 全部 **BLOCKED**。
 - **`0x8D` 标记的真实固件兼容性**：依据官方扩展实现，未在真实 K230 上验证；不支持时普通重开保持失败并保留 `syncRequired`，只能通过 N1 的显式未验证 legacy recovery（要求操作者确认已给板子断电重启）继续；该恢复不证明解析器复位，需实机确认，推荐升级固件。探测写失败/取消不降级、授权一次性消费均由 fake-device Qt Test 覆盖；真实 USB 驱动下的写失败/取消与恢复对话框 UI 仍待实机/GUI 验收。
+- **连接超时/迟到时序的真实驱动验证**：生产 C++ Qt Test 用 fake `openDelayMs` 覆盖了迟到成功/失败与超 settle 窗口；真实 `QSerialPort`/USB 驱动阻塞与 GUI 对话框取消/恢复交互仍需完整 GUI/实机验收。若真实 open 永久卡住，flow 会失败且不排队新 open，旧 worker 操作可能稍后完成，后续 flow 会等待并忽略旧 requestId。
 - **完整 GUI 关闭路径**：未取得正常关闭/退出残留实测证据；R2 的 gate 契约与生产线程由 Qt Test 覆盖，`aboutToShutdown` 接线未被独立测试目标链接。
 - **R2 的“永不退出 worker”场景**：只验证了超过等待预算后 gate 继续等待并在 worker 退出后完成；未验证用户手工结束进程的实际体验。
 - **T02 对比/迁移**：本轮未做（路线选择）。
@@ -275,6 +306,7 @@ python make.py --no-sign-application --no-sign-installer
 
 - 逐项回滚（推荐；按新→旧顺序）：
   - 最终文档/构建记录：`git -C canmv_ide revert <本报告所在提交>`
+  - N1 follow-up 3：`git -C canmv_ide revert c072006`，子模块 `git -C canmv_ide/qt-creator revert 2164036b`
   - N1 lint：`git -C canmv_ide revert c643add`，子模块 `git -C canmv_ide/qt-creator revert 5fb5da74`
   - N1 follow-up 2：`git -C canmv_ide revert 64d0c81`，子模块 `git -C canmv_ide/qt-creator revert 0ac97ce3`
   - N1 follow-up 1：`git -C canmv_ide revert d0098cd`，子模块 `git -C canmv_ide/qt-creator revert 05bdb8db`

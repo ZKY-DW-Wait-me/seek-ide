@@ -92,10 +92,11 @@ python scripts\cpp_tests.py               # 只构建并运行生产 C++ Qt Test
 - 连续帧失败计数：
   - 会话成员，非 static；成功帧清零、新 epoch 清零；前 10 次失败可容忍，第 11 次失败为 fatal
     （`test_failure_counter_is_per_session_and_resets`、`test_eleven_consecutive_frame_failures_are_fatal_until_reopen`）。
-- 解码 mailbox：1 in-flight + 1 pending（最新帧优先）：
-  - 新帧到来时替换旧 pending；若 in-flight 解码完成时已有更新的 pending 帧，则**丢弃旧结果不显示**，
-    转而解码 pending（对齐 `OpenMVPluginIO::frameDecoded` 的 "dropping older result"），
-    见 `test_one_in_flight_one_pending_latest_wins`、`test_session_mailbox_keeps_latest_complete_frame`；
+- 解码 mailbox：1 in-flight + 1 pending（**本模型保留 R1 之前的旧口径**）：
+  - 新帧到来时替换旧 pending；模型在 in-flight 完成且已有 pending 时**丢弃刚完成的旧结果、直接解码 pending**
+    （`test_one_in_flight_one_pending_latest_wins`、`test_session_mailbox_keeps_latest_complete_frame`）。
+    **生产 `OpenMVPluginIO::frameDecoded` 已在 R1 改为先显示当前会话完成帧、再派发 pending；**
+    该旧口径只用于历史对照，生产行为以 `tests/cpp` 的 `continuousInputStillDisplaysCompletedFrame` 为准；
   - 仅当 epoch 仍为当前时才显示；旧 epoch 结果丢弃
     （`test_invalidate_clears_displayed_and_drops_stale_result`、
     `test_stale_in_flight_frees_slot_and_pending_promotes`、`test_unowned_or_duplicate_result_is_dropped`）。

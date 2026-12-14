@@ -114,10 +114,13 @@ git checkout k230
 # For an existing checkout where the submodule was not initialized:
 git submodule update --init --recursive
 
-# The submodule must be at the pinned commit:
+# Current candidate submodule commit (verify it matches the outer commit's gitlink):
 git submodule status
-# 47e7d55b6916fb9abb490fe85815c3c2c242c783 qt-creator (heads/k230)
+# c50492d53b86caf6fb66490360e67329979d289e qt-creator (detached at R3 follow-up)
 ```
+
+The **Baseline** table below records the original T00 pin (`47e7d55`); the
+current candidate adds S01–S09 + R1–R4 and the R3 follow-up (`c50492d5`).
 
 The `qt-creator` submodule is required: `make.py` reads the IDE version from
 `qt-creator/cmake/QtCreatorIDEBranding.cmake` and configures the build from
@@ -318,7 +321,7 @@ target but does not build the IDE):
 git submodule status                              # submodule at pinned commit
 python scripts\verify.py                          # lint + Python model + production C++ Qt Tests
 python scripts\verify.py --skip-cpp-tests         # no Qt toolchain: skip C++ test build
-python scripts\cpp_tests.py                       # only build/run tests/cpp (13 Qt Test functions)
+python scripts\cpp_tests.py                       # only build/run tests/cpp (13 functional tests; Totals 15)
 python tests\run_tests.py                         # only the 45-case Python reference model
 python -m py_compile make.py                      # build-script syntax
 python make.py --help                             # CLI compatibility
@@ -338,12 +341,17 @@ are recorded in [`docs/fix-report.md`](docs/fix-report.md). In short:
 
 - `tests/` (45 cases) is a **pure-Python reference model**; it does not load Qt
   or production C++ and is **not** a production regression gate.
-- `tests/cpp/` (13 Qt Test functions) compiles the production transport / IO
+- `tests/cpp/` (13 functional test functions; QtTest totals 15 passed including
+  `initTestCase`/`cleanupTestCase`) compiles the production transport / IO
   parser / decoder / shutdown gate and drives them through fake transports; it
-  is the R1–R4 regression suite, but still not hardware acceptance.
+  is the R1–R4 + R3 follow-up regression suite, but still not hardware
+  acceptance.
 - Shutdown has **no hard upper bound**: `OpenMVShutdownGate` delays completion
   until every owned worker thread has actually exited and shows a notice after
   1.5s; a stuck worker can keep shutdown pending (never `QThread::terminate`).
+  If an in-progress operation has not emitted `workingDone` yet (for example a
+  modal connect/save dialog), the gate has not started and even the 1.5s notice
+  will not appear until that operation unwinds.
 - Serial `overallTimer` is a **read-phase timeout**, not an end-to-end command
   transaction deadline; start/stop remain synchronous control flow with bounded
   wait helpers, not a complete asynchronous state machine. See the review items

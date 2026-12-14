@@ -15,8 +15,9 @@
 | R1 | `a4dc5699` | `fab626e9` | 修复 `frameDecoded` 显示饥饿；新增生产 C++ Qt Test 基础设施 |
 | R2 | `519aab95` | `f6d5d520` | 线程未退出时的安全关闭契约（`OpenMVShutdownGate`） |
 | R3 | `0699e622` | `f923e13b` | 迟到帧尾部：`QUERY_STATUS` 标记重同步 + 失败关闭/重开需标记 |
+| R3 follow-up | `c50492d5` | `6449557` | 复审发现：空响应超时与 learnMTU 失败/取消关闭后也要置 `m_syncRequired`；补 2 个 fake-device 测试 |
 | R4 | （未改生产代码） | `89fa9c98` | 扩充生产 C++ Qt Test；`scripts/cpp_tests.py` + `verify.py` 接入；范围声明修正 |
-| R5 | （未改生产代码） | 本报告所在提交 | 文档“硬上限/完整状态机/事务总超时”等表述修正与最终构建记录 |
+| R5 | （未改生产代码） | `adcd2ed` + 本报告所在后续提交 | 文档“硬上限/完整状态机/事务总超时”等表述修正、R3 follow-up 与最终构建记录 |
 
 - 本轮所有提交均为本地提交，未 `git push`。
 - R1–R4 每项独立提交（子模块修复 + 外层指针/测试/脚本分别提交）。
@@ -70,13 +71,15 @@
   - `FRAME_DUMP` 短/停顿：先重同步；成功才报 `TimedOut`（IO 可恢复地中止当前帧），失败则关闭端口报 `Disconnected`（IO fatal）。
   - `abortOkay`（TX_BUF）停顿：仅重同步成功才返回 `Partial` 并保持端口；失败关闭端口报 `Disconnected`。
   - 响应长度超出预期：视为失步，不把前 N 字节当有效回复；重同步成功返回 `TimedOut`，失败关闭端口报 `Disconnected`。
-  - 取消/写失败/非空部分失败会关闭端口并设置 `m_syncRequired`；下一次 `open()` 必须先通过 `QUERY_STATUS` 标记探测才允许继续；若设备不回应标记，`open` 失败并提示重连/重新上电。**不把 close/open 当成天然重同步**。
+  - **任何在命令写出后关闭端口的失败路径**都会设置 `m_syncRequired`：取消/写失败、非空部分失败、空响应超时、learnMTU 失败或取消（已尝试写出探测包）、重同步失败，以及响应超长视为失步。下一次 `open()` 必须先通过 `QUERY_STATUS` 标记探测才允许继续；若设备不回应标记，`open` 失败并提示重连/重新上电。**不把 close/open 当成天然重同步**。（R3 follow-up `c50492d5` 补齐了空响应超时与 learnMTU 的遗漏；取消发生在任何 learnMTU 写入之前仍视为干净关闭。）
 - 测试（fake byte 设备，严格按 due 时间与顺序交付，模拟晚到尾部）：
   - `lateFrameTailAfterDrainWindowIsResynchronized`：FRAME_DUMP 只有 4/16 字节；晚到尾部在 +400ms（旧 quiet 50ms / max 300ms 窗口之后）到达，随后是标记；主机在 ~200ms stall 后发 QUERY_STATUS，扫描丢弃 8 字节尾部、看到标记后返回 `TimedOut`；随后 FW_VERSION 立即返回，读到正确 12 字节；无重开（`openCount==1`）。
   - `resyncFailureClosesPortAndReopenRequiresStatusMarker`：设备不回应标记 → 关闭端口、`Disconnected`；后续命令不再写入（fake 未收到 FW_VERSION）；重新 `open` 仍失败；设备开始回应标记后 `open` 成功并读正确版本。
-  - 修复前对照（R2 串口代码 + R3 新测试）：`build/r3-test-prefix.log` 失败（旧实现 ~276ms 就返回且状态/耗时断言失败，`elapsed=292ms`、状态 `TimedOut` 而非 `Disconnected`）。
-- 证据：`build/r3-test.log`（10/10 通过）。
-- **限制**：`0x8D` 标记能力来自官方扩展实现与协议描述，未在本环境用真实 K230 固件验证；若旧固件不支持该标记，帧超时/取消/非空失败后的恢复会走“关闭 + 重开需标记/提示”，这是安全降级而非已证明的自动恢复。实机 BLOCKED。
+  - `emptyResponseTimeoutRequiresStatusMarkerOnReopen`（R3 follow-up）：普通命令 150ms 空响应超时 → 关闭端口；无标记重开被拒绝；标记确认后重开成功并可读正确版本。
+  - `learnMtuCancelRequiresStatusMarkerOnReopen`（R3 follow-up）：learnMTU 已写出探测包后取消 → 关闭端口；无标记重开被拒绝；标记确认后重开成功并可读正确版本。
+  - 修复前对照：`build/r3-test-prefix.log`（R2 串口代码）失败（旧 drain 在 ~276ms 返回、状态 `TimedOut` 而非 `Disconnected`）；`build/r3b-test-prefix.log`（R3 首版）失败（空超时/learnMTU 取消后无标记重开被错误接受）。
+- 证据：`build/r3-test.log`（10/10 通过）、`build/r3b-test.log`（15/15，含 init/cleanup；13 个功能测试）。
+- **限制**：`0x8D` 标记能力来自官方扩展实现与协议描述，未在本环境用真实 K230 固件验证；若旧固件不支持该标记，任何“已写出命令后关闭端口”的失败（帧超时、取消、空响应超时、learnMTU 失败/取消、非空部分失败、重同步失败）之后的恢复都会走“关闭 + 重开需标记/提示”，这是安全降级而非已证明的自动恢复；不支持标记且仍有迟到字节时可能需重新插拔/上电。实机 BLOCKED。
 
 ### R4 — 调用生产 C++ 的 Qt Test / fake transport 测试
 
@@ -85,13 +88,14 @@
   - `FakeIoTransport`：信号级 fake（inert transport shell，无工作线程），驱动真实 `OpenMVPluginIO` + `OpenMVFrameDecoder`。
   - `FakeSerialDevice`：字节级 fake（transport factory 注入），驱动真实串口 worker 的读取/超时/取消/重同步逻辑；支持阻塞 `open()` 以测试超预算关闭。
 - `scripts/cpp_tests.py`：自动发现 Qt/CMake/Ninja/MinGW，构建并以 `QT_QPA_PLATFORM=offscreen` 运行，日志 `build/lint/cpp-tests.log`；`verify.py` 默认三阶段：lint → Python 参考模型 → 生产 C++ Qt Test（可 `--skip-cpp-tests`）。
-- 当前 13 个 Qt Test：
+- 当前 13 个功能测试函数（QtTest 输出 `Totals: 15 passed`，含 `initTestCase`/`cleanupTestCase`）：
   - R1：`continuousInputStillDisplaysCompletedFrame`、`staleEpochResultIsDropped`
   - R2：`shutdownGateWaitsForUncooperativeWorker`、`shutdownGateCompletesAsynchronouslyWhenIdle`、`overBudgetSerialWorkerDefersShutdownUntilThreadStops`、`overBudgetDecoderDefersShutdownUntilThreadStops`
   - R3：`lateFrameTailAfterDrainWindowIsResynchronized`、`resyncFailureClosesPortAndReopenRequiresStatusMarker`
+  - R3 follow-up：`emptyResponseTimeoutRequiresStatusMarkerOnReopen`、`learnMtuCancelRequiresStatusMarkerOnReopen`
   - R4：`learnedMtuMultiChunkFrameRoundTrip`、`oversizedFrameChunkCountIsRejectedBeforeAnyDump`、`cancelledCommandClosesPortAndNextOpenRequiresMarker`
-- 范围声明：Python 45 项仍是参考模型；`tests/README.md` 已明确它**不是生产 C++/Qt 回归**，且其旧 drain 语义落后于 R3；生产 C++ 以 `tests/cpp/` 为准。
-- 证据：`build/r4-test.log`（13/13）、`build/lint/cpp-tests.log`、`build/r4-verify-stdout.log`（verify PASS）、`build/r3-test-prefix.log` / `build/r1-test-prefix.log`（修复前对照失败）。
+- 范围声明：Python 45 项仍是参考模型；`tests/README.md` 已明确它**不是生产 C++/Qt 回归**，且其旧 drain 与旧 R1 mailbox 语义落后于生产；生产 C++ 以 `tests/cpp/` 为准。`tests/usbdbg_model.py` 的相关注释也已标明“历史 R1 前行为，不代表生产”。
+- 证据：`build/r4-test.log`（QtTest `Totals: 13 passed`）、`build/r3b-test.log`（QtTest `Totals: 15 passed, 0 failed`；13 个功能测试）、`build/r3b-test-prefix.log`（follow-up 修复前两项失败）、`build/lint/cpp-tests.log`、`build/r4-verify-stdout.log` / 最终 verify 日志（PASS）。
 
 ### 首轮 S01–S09（保留，见前序提交 `d662bc26`）
 
@@ -115,9 +119,11 @@ python scripts\verify.py
 | R2 修复后（含 R1） | 8/8 通过 | `build/r2-test.log` |
 | R3 修复前（R2 串口代码 + R3 测试） | 失败：旧 drain 在 ~276ms 返回，状态 `TimedOut` 而非 `Disconnected` | `build/r3-test-prefix.log` |
 | R3 修复后（含 R1/R2） | 10/10 通过 | `build/r3-test.log` |
-| R4 扩充后 | 13/13 通过 | `build/r4-test.log` |
-| 最终 `cpp_tests.py` | PASS，13 passed / 0 failed | `build/lint/cpp-tests.log` |
-| 最终 `verify.py` | PASS：lint 0 error/0 warning，Python 模型 45/45，生产 C++ 13/13 | `build/lint/verify.log`、`build/r4-verify-stdout.log` |
+| R4 扩充后 | 11 个功能测试全过（QtTest `Totals: 13 passed`，含 init/cleanup） | `build/r4-test.log` |
+| R3 follow-up 修复前（R3 首版串口代码 + 新测试） | 2 项新测试失败：空超时/learnMTU 取消后无标记重开被错误接受 | `build/r3b-test-prefix.log` |
+| R3 follow-up 修复后 | 13 个功能测试全过（QtTest `Totals: 15 passed`，含 init/cleanup） | `build/r3b-test.log` |
+| 最终 `cpp_tests.py` | PASS，QtTest `15 passed / 0 failed`（13 功能 + init/cleanup） | `build/lint/cpp-tests.log` |
+| 最终 `verify.py` | PASS：lint 0 error/0 warning，Python 模型 45/45，生产 C++ 13 个功能测试全过（Totals 15） | `build/lint/verify.log`、最终 verify stdout 日志 |
 
 注：R4 后 lint 的 cppcheck 统计为 14 个改动 C++ 文件、**0 error / 0 warning / 19 performance advisory**（比 R1–R3 前的 16 条多 3 条，均为新代码的 `useInitializationList` 风格建议，按指令暂不清理；未新增 suppression）。Python ruff 7 个文件 0 error。
 
@@ -128,14 +134,14 @@ cd D:\vscode\project_canmv_ide\canmv_ide
 python make.py --no-sign-application --no-sign-installer
 ```
 
-- 结果：**exit 0**；日志 `build/make-final-r1-r4.log`；1476 行，0 条 `warning:`，0 条 `error:`。
+- 结果：**exit 0**；日志 `build/make-final-r3b.log`；1468 行，0 条 `warning:`，0 条 `error:`。
 - 产物（R1–R4 重新构建，未签名）：
 
 | 产物 | 大小 | SHA-256 |
 |---|---:|---|
-| `build/canmv-ide-windows-4.0.9.exe` | `194.48` MB | `B56A59E233350E957364EB3D4F727E84E4AB970C7360F6293DB7B03E33567971` |
-| `build/canmv-ide-windows-4.0.9-installer-archive.7z` | `162.71` MB | `A8C03B8C6F23545D83EB866BF4B0886911B8BB26D09645090F82E726A6EB7595` |
-| `build/lib/qtcreator/plugins/libOpenMV.dll`（安装树同） | `5.58` MB | `75E03E63172810ED20D2BE3F91514AC381E2CD045599F98B28C2A51D55B72060` |
+| `build/canmv-ide-windows-4.0.9.exe` | `194.48` MB | `3181C3AA193CF18866D0DF3A3157E860C77E9F7A04AB53AA690AA885E62D4446` |
+| `build/canmv-ide-windows-4.0.9-installer-archive.7z` | `162.71` MB | `EAF04FD8E18A4800CEA3612322090657213C589E26E8652A6711D510E0F09873` |
+| `build/lib/qtcreator/plugins/libOpenMV.dll`（安装树同） | `5.58` MB | `7141F90B6C7CA10578562967F8CC5814723D12D61820F177471234D23507FE74` |
 
 ### 4.3 冒烟测试（无板）
 
@@ -149,15 +155,16 @@ python make.py --no-sign-application --no-sign-installer
 3. **Start/Stop 不是完整异步状态机**：当前仍是同步控制流程 + 有界 wait helper（队列/状态/停止确认/文本 drain/预览排空 + 4s 控制流预算），并轮询 `m_shuttingDown`；不是任务书意义上的完整异步状态机。仍存在嵌套 `QEventLoop` 的事件重入风险：模态对话框、`processEvents`/定时器、用户再次触发操作、关机与操作的交叉回调等；`m_working`/重试守卫/超时/`m_ignoreStaleScriptRunning` 只是降低风险，未消除。实机与人工关闭测试 BLOCKED。
 4. **`-auto_update`/`-auto_erase`/`-form_key` 是行为变化**：本 K230 构建显式禁用 bootloader/DFU/固件更新与相机注册；这些参数仅解析并警告，走普通连接；不是“功能已修复”。
 5. **T02**：官方 `kendryte/canmv-vscode-extension` 已提供；本轮是路线/范围选择（继续旧 IDE 路线），未做 T02 对比/迁移，不作为技术性 BLOCKED 借口。
-6. **Python 模型 vs 生产 C++**：45 项 Python 模型仍保留 R3 之前的 drain/abortOkay 假设，不能写成生产协议回归通过；权威离线回归为 13 项生产 C++ Qt Test，但仍不是实机验收。
+6. **Python 模型 vs 生产 C++**：45 项 Python 模型仍保留 R3 之前的 drain/abortOkay 假设与 R1 之前的 mailbox 假设，不能写成生产协议回归通过；权威离线回归为 13 个生产 C++ Qt Test 功能函数（QtTest Totals 15，含 init/cleanup），但仍不是实机验收。
 
 ## 6. 修改文件与提交
 
 - R1（子模块 `a4dc5699`）：`openmvpluginio.{h,cpp}`、`openmvpluginserialport.{h,cpp}`；外层 `fab626e9`：`tests/cpp/{CMakeLists.txt,README.md,tst_openmv_production.cpp,stubs/utils/hostosinfo.h,fakes/fakeiotransport.{h,cpp}}`。
 - R2（子模块 `519aab95`）：`CMakeLists.txt`、`openmvplugin.{h,cpp}`、`openmvpluginio.{h,cpp}`、`openmvpluginserialport.{h,cpp}`、新增 `openmvpluginshutdown.{h,cpp}`；外层 `f6d5d520`：`tests/cpp/fakes/fakeserialdevice.{h,cpp}`、`tests/cpp/tst_openmv_production.cpp`、`tests/cpp/CMakeLists.txt`。
 - R3（子模块 `0699e622`）：`openmvpluginserialport.{h,cpp}`；外层 `f923e13b`：`tests/cpp/tst_openmv_production.cpp`。
+- R3 follow-up（子模块 `c50492d5`）：`openmvpluginserialport.cpp`（空响应超时与 learnMTU 失败/取消关闭后置 `m_syncRequired`）；外层 `6449557`：`tests/cpp/tst_openmv_production.cpp`（2 个新 fake-device 测试）。
 - R4（外层 `89fa9c98`）：`scripts/cpp_tests.py`、`scripts/verify.py`、`scripts/README.md`、`tests/README.md`、`tests/cpp/README.md`、`tests/cpp/tst_openmv_production.cpp`。
-- R5（本报告所在外层提交）：`README.md`、`docs/fix-report.md`、`docs/build-manifest.md`（以及构建/验证记录）。
+- R5（外层 `adcd2ed` + 本报告所在后续提交）：`README.md`、`docs/fix-report.md`、`docs/build-manifest.md`、`tests/README.md`、`tests/cpp/README.md`、`scripts/README.md`、`tests/usbdbg_model.py` 注释（历史口径标注）与构建/验证记录。
 - 未纳入版本控制：`build/`（日志与产物）、`FromGPT/`（仓库外）。
 
 ## 7. 未运行 / BLOCKED
@@ -174,7 +181,7 @@ python make.py --no-sign-application --no-sign-installer
 ## 8. 残余风险
 
 1. **真实链路时序/固件**：R3 标记重同步基于官方扩展协议，真实 K230 固件是否始终响应 `0x8D`、迟到尾部是否总先于标记、取消后设备状态是否可恢复，均未实机验证；不支持时会在超时后关闭连接并要求标记，可能表现为“需重新插拔/上电”。
-2. **关闭等待**：worker 卡死时 IDE 不自动退出（无硬时限、不 terminate），只提示；这是为了不在线程仍执行插件代码时卸载模块。若模态对话框阻塞在 connect/save，关机也会等待用户关闭对话框（现有 R2 未自动关模态框）。
+2. **关闭等待**：worker 卡死时 IDE 不自动退出（无硬时限、不 terminate），只提示；这是为了不在线程仍执行插件代码时卸载模块。若模态对话框阻塞在 connect/save，或 `m_working` 操作尚未发出 `workingDone`，gate 尚未启动，关机也会等待用户关闭对话框，此时连 1.5s waitNotice 都不会出现（现有 R2 未自动关模态框、未在操作卡死时提前启动 gate）。
 3. **Start/Stop 事件重入**：有界 helper 与 `m_working` 守卫降低但不能消除嵌套事件循环重入（用户操作、对话框、定时器、关机交叉）；未做完整异步状态机重构（超出本轮范围）。
 4. **R1 显示策略**：now 先显示已完成帧再派发 pending；极端情况可能显示略旧帧后再显示新帧（符合“不饥饿”要求，但不等同于每帧实时）；显示帧数低于输入帧数属预期。
 5. **测试范围**：生产 C++ Qt Test 用 fake 设备/测试延迟钩子，未覆盖真实 `QSerialPort` 驱动、真实 USB 时序、Qt Creator 插件管理器卸载行为。
@@ -186,6 +193,7 @@ python make.py --no-sign-application --no-sign-installer
 - 逐项回滚（推荐）：
   - R4：`git -C canmv_ide revert 89fa9c98`
   - R3：`git -C canmv_ide revert f923e13b`，子模块 `git -C canmv_ide/qt-creator revert 0699e622`
+  - R3 follow-up：`git -C canmv_ide revert 6449557`，子模块 `git -C canmv_ide/qt-creator revert c50492d5`（注意 revert 顺序：先 revert R4/R5 文档，再按 R3b→R3→R2→R1）
   - R2：`git -C canmv_ide revert f6d5d520`，子模块 `git -C canmv_ide/qt-creator revert 519aab95`
   - R1：`git -C canmv_ide revert fab626e9`，子模块 `git -C canmv_ide/qt-creator revert a4dc5699`
 - 整体回到首轮候选：子模块 `git checkout d662bc26`，外层 `git revert` 对应提交；或回到基线 `47e7d55` / `9a80ffe` 后重新构建。

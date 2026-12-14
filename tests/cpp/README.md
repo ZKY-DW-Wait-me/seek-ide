@@ -39,14 +39,15 @@ cmake --build build/tests-cpp
 .\build\tests-cpp\tst_openmv_production.exe
 ```
 
-## Coverage (13 Qt Test functions)
+## Coverage (13 functional test functions; QtTest reports `Totals: 15 passed` including `initTestCase`/`cleanupTestCase`)
 
 | Requirement | Tests |
 |---|---|
 | R1 display starvation / mailbox bound / stale epoch | `continuousInputStillDisplaysCompletedFrame`, `staleEpochResultIsDropped` |
 | R2 safe shutdown gate + over-budget production workers | `shutdownGateWaitsForUncooperativeWorker`, `shutdownGateCompletesAsynchronouslyWhenIdle`, `overBudgetSerialWorkerDefersShutdownUntilThreadStops`, `overBudgetDecoderDefersShutdownUntilThreadStops` |
-| R3 late frame tail resync + failure/reopen marker contract | `lateFrameTailAfterDrainWindowIsResynchronized`, `resyncFailureClosesPortAndReopenRequiresStatusMarker`, `cancelledCommandClosesPortAndNextOpenRequiresMarker` |
-| R4 production parser/decoder/transport paths | `learnedMtuMultiChunkFrameRoundTrip`, `oversizedFrameChunkCountIsRejectedBeforeAnyDump` |
+| R3 late frame tail resync + failure/reopen marker contract | `lateFrameTailAfterDrainWindowIsResynchronized`, `resyncFailureClosesPortAndReopenRequiresStatusMarker` |
+| R3 follow-up (empty timeout / learn-MTU failure) | `emptyResponseTimeoutRequiresStatusMarkerOnReopen`, `learnMtuCancelRequiresStatusMarkerOnReopen` |
+| R4 production parser/decoder/transport paths | `learnedMtuMultiChunkFrameRoundTrip`, `oversizedFrameChunkCountIsRejectedBeforeAnyDump`, `cancelledCommandClosesPortAndNextOpenRequiresMarker` |
 
 The R1 test uses the `OPENMV_TESTING`-only decode-delay hook so decode is
 deterministically slower than the frame feed; all other behavior is the
@@ -60,8 +61,9 @@ scans for it while discarding stale bytes before it
 Evidence logs from the implementation rounds: `build/r1-test-prefix.log`
 (R1 regression fails before the fix), `build/r1-test-pass.log`,
 `build/r2-test.log`, `build/r3-test-prefix.log` (R3 fails against R2 serial
-code), `build/r3-test.log`, `build/r4-test.log`, `build/lint/cpp-tests.log`
-(`build/` is gitignored).
+code), `build/r3-test.log`, `build/r4-test.log`, `build/r3b-test-prefix.log`
+(R3 follow-up empty-timeout/learn-MTU tests fail against the first R3 commit),
+`build/r3b-test.log`, `build/lint/cpp-tests.log` (`build/` is gitignored).
 
 ## Scope limits
 

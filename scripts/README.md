@@ -112,6 +112,7 @@ python tests\run_tests.py
 - 编译的生产源码：`openmvpluginserialport.cpp`、`openmvpluginio.cpp`、`openmvpluginshutdown.cpp`、
   `tools/myqserialportinfo.cpp`；fake 设备替换真实 USB 串口，不触碰硬件。
 - 统一日志 `build/lint/cpp-tests.log`（含 configure/build/run 命令与完整输出）。
+- QtTest 输出 `Totals: N passed` 包含 `initTestCase`/`cleanupTestCase`；当前为 13 个功能测试 + 2 个框架用例 = `Totals: 15 passed`。
 - 退出码：`0` 通过；`1` 构建或测试失败；`2` 缺少 Qt/CMake/Ninja 等工具链。
 
 ## 已知限制

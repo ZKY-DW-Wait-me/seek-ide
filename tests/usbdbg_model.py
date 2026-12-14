@@ -50,12 +50,14 @@ Expected contract (T10/T11 of the repair plan)
   than 10 consecutive failed frames (11th failure) is fatal.  A fatal session
   rejects further frame requests until it is reopened (new epoch).
 * Decode mailbox: one decode in flight plus one pending slot; the pending slot
-  keeps the newest frame (latest wins, older pending is dropped).  If a newer
-  frame is already pending when the in-flight decode finishes, the older
-  result is dropped without being displayed and the pending frame is decoded
-  instead (matches OpenMVPluginIO::frameDecoded).  A decode result is displayed
-  only if its epoch is still current; results for an invalidated epoch are
-  dropped.
+  keeps the newest frame (latest wins, older pending is dropped).  HISTORICAL
+  R1-BEFORE SEMANTICS: this Python model still drops a completed result when a
+  newer pending frame exists and dispatches pending instead.  Production
+  OpenMVPluginIO::frameDecoded was fixed in R1 to display the completed
+  current-session result first and then dispatch pending; this model is kept as
+  a historical reference and is NOT production behavior.  A decode result is
+  displayed only if its epoch is still current; results for an invalidated epoch
+  are dropped.
 * Cancellation: only shutdown/disconnect cancels the in-flight chunk (the
   worker closes the port to keep the byte stream in sync and returns
   ``Cancelled``).  ``stop`` only drops preview chunks that have not been sent
@@ -903,9 +905,12 @@ class DecodeMailbox:
       pending job is dropped (latest frame wins).
     * ``complete()`` accepts a worker result only when it belongs to the
       in-flight job AND its epoch is still current.  Stale results are counted
-      and dropped, never displayed.  If a newer frame is already pending when
-      the in-flight decode completes, the older completed result is dropped
-      (latest wins) and the pending job is dispatched instead.
+      and dropped, never displayed.  HISTORICAL R1-BEFORE SEMANTICS: if a newer
+      frame is already pending when the in-flight decode completes, the older
+      completed result is dropped (latest wins) and the pending job is
+      dispatched instead.  Production ``OpenMVPluginIO::frameDecoded`` was fixed
+      in R1 to display the completed current-session result first and then
+      dispatch the pending frame; this model is not production behavior.
     * ``invalidate(new_epoch)`` clears the displayed image and drops pending
       work; an in-flight result from the old epoch will be dropped when it
       arrives.  New work can be queued behind the stale in-flight slot.
@@ -965,8 +970,11 @@ class DecodeMailbox:
             self.stale_results_dropped += 1
             return None
         if self.pending is not None:
-            # Latest frame wins: a newer frame is already waiting, so this
-            # older completed result is dropped without being displayed.
+            # HISTORICAL R1-BEFORE behavior: a newer frame is already waiting,
+            # so this older completed result is dropped without being displayed.
+            # Production OpenMVPluginIO was fixed in R1 to display the completed
+            # current-session frame first, then dispatch pending; this model is
+            # not production behavior (see tests/cpp for the production tests).
             self.dropped_completed += 1
             self.in_flight = None
             self._promote()

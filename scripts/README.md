@@ -111,9 +111,15 @@ python tests\run_tests.py
   `tst_openmv_production`，再用 `QT_QPA_PLATFORM=offscreen` 运行。
 - 编译的生产源码：`openmvpluginserialport.cpp`、`openmvpluginio.cpp`、`openmvpluginshutdown.cpp`、
   `tools/myqserialportinfo.cpp`；fake 设备替换真实 USB 串口，不触碰硬件。
-- 统一日志 `build/lint/cpp-tests.log`（含 configure/build/run 命令与完整输出）。
-- QtTest 输出 `Totals: N passed` 包含 `initTestCase`/`cleanupTestCase`；当前为 13 个功能测试 + 2 个框架用例 = `Totals: 15 passed`。
-- 退出码：`0` 通过；`1` 构建或测试失败；`2` 缺少 Qt/CMake/Ninja 等工具链。
+- **结果文件严格校验（N2）**：每次运行前删除旧文件，以 `-o <build-dir>/qt-test-results.txt,txt`
+  运行并把结果文件内容写入日志；**只从本次结果文件判断 PASS**。结果文件缺失/为空/过期、
+  `Totals:` 行缺失或不可解析、failed/skipped/blacklisted 非 0、任一关键功能测试未实际出现
+  `PASS`、或 passed 数量与“关键测试数 + initTestCase/cleanupTestCase”不一致，均 FAIL。
+  当前 14 个关键功能测试 + 2 个框架用例 = `Totals: 16 passed`。
+- `--test-filter` 只允许 14 个关键测试名；过滤运行时只执行所选测试，并要求所选测试 + 框架测试
+  全部 PASS（未知名称 exit 2；不允许 0 用例被当成 PASS）。
+- 统一日志 `build/lint/cpp-tests.log`（含 configure/build/run 命令、完整 QtTest 结果文件与校验结论）。
+- 退出码：`0` 通过；`1` 构建或测试失败/结果文件缺失或校验失败；`2` 缺少工具链或非法参数/过滤名。
 
 ## 已知限制
 

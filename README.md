@@ -53,10 +53,11 @@ See [`docs/build-manifest.md`](docs/build-manifest.md) for exact versions,
 installation paths, the T00 baseline build result (run by the project Lead) and
 the verification status. **No hardware test result is claimed by this README.**
 
-> **Status: candidate build, not accepted as stable.** The R1–R4 fixes from the
-> second review (`FromGPT/CanMV_修复交付二次审阅.md`) are implemented and covered
-> by production C++ Qt Tests with fake transports; real-board/UI acceptance
-> remains **BLOCKED**.
+> **Status: candidate build, not accepted as stable.** R1–R4, the R3 follow-up
+> and N1/N2 are implemented and covered by production C++ Qt Tests with fake
+> transports; real-board/UI acceptance remains **BLOCKED**. The candidate will
+> now enter full GUI and real K230 acceptance; no further feature work is
+> planned in this round.
 
 ## Building on Windows
 
@@ -116,11 +117,11 @@ git submodule update --init --recursive
 
 # Current candidate submodule commit (verify it matches the outer commit's gitlink):
 git submodule status
-# c50492d53b86caf6fb66490360e67329979d289e qt-creator (detached at R3 follow-up)
+# 52764f76b9adcaf3d627434ee9a8d8d7035cca7f qt-creator (detached at N1)
 ```
 
 The **Baseline** table below records the original T00 pin (`47e7d55`); the
-current candidate adds S01–S09 + R1–R4 and the R3 follow-up (`c50492d5`).
+current candidate adds S01–S09 + R1–R4 + R3 follow-up + N1/N2 (`52764f76`).
 
 The `qt-creator` submodule is required: `make.py` reads the IDE version from
 `qt-creator/cmake/QtCreatorIDEBranding.cmake` and configures the build from
@@ -321,7 +322,7 @@ target but does not build the IDE):
 git submodule status                              # submodule at pinned commit
 python scripts\verify.py                          # lint + Python model + production C++ Qt Tests
 python scripts\verify.py --skip-cpp-tests         # no Qt toolchain: skip C++ test build
-python scripts\cpp_tests.py                       # only build/run tests/cpp (13 functional tests; Totals 15)
+python scripts\cpp_tests.py                       # only build/run tests/cpp (14 functional tests; Totals 16)
 python tests\run_tests.py                         # only the 45-case Python reference model
 python -m py_compile make.py                      # build-script syntax
 python make.py --help                             # CLI compatibility
@@ -341,11 +342,14 @@ are recorded in [`docs/fix-report.md`](docs/fix-report.md). In short:
 
 - `tests/` (45 cases) is a **pure-Python reference model**; it does not load Qt
   or production C++ and is **not** a production regression gate.
-- `tests/cpp/` (13 functional test functions; QtTest totals 15 passed including
+- `tests/cpp/` (14 functional test functions; QtTest totals 16 passed including
   `initTestCase`/`cleanupTestCase`) compiles the production transport / IO
   parser / decoder / shutdown gate and drives them through fake transports; it
-  is the R1–R4 + R3 follow-up regression suite, but still not hardware
-  acceptance.
+  is the R1–R4 + R3 follow-up + N1 regression suite, but still not hardware
+  acceptance. `scripts/cpp_tests.py` now requires **this run's QtTest result
+  file** (`build/tests-cpp/qt-test-results.txt`) and verifies Totals plus all
+  14 key tests actually PASS; missing/unparseable Totals or missing key tests
+  FAIL the run.
 - Shutdown has **no hard upper bound**: `OpenMVShutdownGate` delays completion
   until every owned worker thread has actually exited and shows a notice after
   1.5s; a stuck worker can keep shutdown pending (never `QThread::terminate`).
@@ -356,6 +360,14 @@ are recorded in [`docs/fix-report.md`](docs/fix-report.md). In short:
   transaction deadline; start/stop remain synchronous control flow with bounded
   wait helpers, not a complete asynchronous state machine. See the review items
   R5 and `docs/fix-report.md` for the remaining event-reentrancy caveats.
+- After a desync, a plain close/open is never treated as synchronization. If the
+  firmware does not answer `USBDBG_QUERY_STATUS (0x8D)`, normal opens keep
+  failing and `syncRequired` stays set; reconnecting the cable or power-cycling
+  alone is **not** proof of alignment. The only continuation is the explicit,
+  operator-confirmed **unverified legacy recovery** action in the Connect dialog
+  (power-cycle the board off/on, close other serial users, accept the warning);
+  it opens one unverified session and is re-required after the next
+  written-then-closed failure. Upgrading the firmware is recommended.
 
 ## Project constraints
 

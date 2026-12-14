@@ -36,6 +36,8 @@ python scripts\cpp_tests.py               # 只构建并运行生产 C++ Qt Test
 ```
 
 日志：`build/lint/cpp-tests.log`（C++）、`build/lint/tests.log`（Python 模型）、`build/lint/verify.log`。
+`cpp_tests.py` 只依据本次生成的 `build/tests-cpp/qt-test-results.txt` 判定 PASS：结果文件缺失、
+Totals 缺失/不可解析、或关键功能用例未实际 PASS 都返回非零，不再仅凭退出码通过。
 
 ## 对齐的契约（Python 参考模型；R3 之前的重同步语义已落后于生产 C++）
 

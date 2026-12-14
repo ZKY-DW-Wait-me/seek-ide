@@ -1,0 +1,30 @@
+# Reviewed cppcheck suppressions for the OpenMV plugin (CanMV IDE K230).
+#
+# Format: <error-id>:<file pattern>[:<line>]  ('#' comment lines are ignored by cppcheck)
+#
+# Policy:
+#  * Only reviewed false positives or out-of-scope third-party code may be listed.
+#  * Real defects MUST NOT be suppressed. In particular the S01 finding
+#    `uninitMemberVar` in openmvpluginserialport.cpp must stay visible until fixed.
+#  * cppcheck performance/portability findings are advisory and are NOT gated by
+#    default; do not suppress them here. If you run `--cpp-strict`, review each
+#    advisory before adding an entry (do not blanket-suppress whole files).
+#  * If a pattern stops matching after upstream edits, the finding will resurface;
+#    re-review it instead of widening the suppression blindly.
+
+# 1) qcustomplot is a bundled third-party plotting library (GPL) pulled in via
+#    histogram/openmvpluginhistogram.h. It is not modified by this repair; its
+#    findings (uninitMemberVarNoCtor / duplInheritedMember / returnByReference)
+#    are out of scope and pre-existing.
+*:*/qcustomplot/*
+
+# 2) openTerminalMenuData_t is a plain aggregate that is default-constructed and
+#    then has every field assigned before use (openmvplugin.cpp: open-terminal menu
+#    population sites, e.g. 2517-2522 and 4235-4243 at baseline 47e7d55).
+#    Pre-existing, untouched by this repair; cppcheck's uninitMemberVarNoCtor does
+#    not see the field assignments that follow the default construction.
+uninitMemberVarNoCtor:openmvplugin.h
+
+# 3) MyQSerialPortInfo getters intentionally return QString by value to mirror the
+#    QSerialPortInfo API (pre-existing signature, outside the repair scope).
+returnByReference:tools/myqserialportinfo.h

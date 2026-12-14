@@ -2,7 +2,12 @@
 
 # by: Kwabena W. Agyeman - kwagyeman@openmv.io
 
-import argparse, os, re, stat, sys, subprocess
+import argparse
+import os
+import re
+import stat
+import subprocess
+import sys
 
 from pathlib import Path
 
@@ -93,26 +98,18 @@ def find_qtdir(rpi):
         os.environ["PATH"] = path + os.environ["PATH"]
         return rpi
     elif sys.platform.startswith('win'):
-        qtdir = get_qt_base_dir() # match(os.sep, r"Qt")
-        if qtdir:
-            qtdir = match(qtdir, r"\d+\.\d+(\.\d+)?")
+        for qt_base in find_windows_qt_bases():
+            if not os.path.isdir(qt_base):
+                continue
+            version_dir = match(qt_base, r"\d+\.\d+(\.\d+)?")
+            if not version_dir:
+                continue
+            qtdir = search(version_dir, r"mingw")
             if qtdir:
-                qtdir = search(qtdir, r"mingw")
-                if qtdir:
-                    os.environ["QTDIR"] = qtdir
-                    path = ';' + os.path.join(qtdir, "bin")
-                    os.environ["PATH"] = os.environ["PATH"] + path
-                    return qtdir
-        qtdir = match(os.path.expanduser('~'), r"Qt")
-        if qtdir:
-            qtdir = match(qtdir, r"\d+\.\d+(\.\d+)?")
-            if qtdir:
-                qtdir = search(qtdir, r"mingw")
-                if qtdir:
-                    os.environ["QTDIR"] = qtdir
-                    path = ';' + os.path.join(qtdir, "bin")
-                    os.environ["PATH"] = os.environ["PATH"] + path
-                    return qtdir
+                os.environ["QTDIR"] = qtdir
+                path = ';' + os.path.join(qtdir, "bin")
+                os.environ["PATH"] = os.environ["PATH"] + path
+                return qtdir
     elif sys.platform.startswith('darwin'):
         qtdir = get_qt_base_dir() # match(os.path.expanduser('~'), r"Qt")
         if qtdir:
@@ -136,6 +133,30 @@ def find_qtdir(rpi):
                     os.environ["PATH"] = os.environ["PATH"] + path
                     return qtdir
     return None
+
+def find_windows_qt_bases():
+    """
+    Locate candidate Qt roots on Windows when qmake is not on PATH.
+    A Qt root contains version directories and a sibling Tools directory,
+    matching the layout make.py expects (for example D:\\QT).
+    """
+    bases = []
+    detected_base = get_qt_base_dir()
+    if detected_base:
+        bases.append(str(detected_base))
+    for env_name in ("QTDIR", "QT_ROOT_DIR"):
+        value = os.environ.get(env_name)
+        if value:
+            env_path = Path(value)
+            if (env_path / "bin" / "qmake.exe").is_file():
+                bases.append(str(env_path.parent.parent))
+            else:
+                bases.append(str(env_path))
+    bases.extend(["D:\\QT", "C:\\Qt"])
+    home_qt = match(os.path.expanduser('~'), r"Qt")
+    if home_qt:
+        bases.append(home_qt)
+    return bases
 
 def find_mingwdir():
     if sys.platform.startswith('win'):
@@ -337,9 +358,19 @@ def find_windowssdkdir():
     return None
 
 def get_ideversion(folder):
-    for line in reversed(list(open(os.path.join(folder, "qt-creator/cmake/QtCreatorIDEBranding.cmake")))):
-        match = re.search(r'set\(IDE_VERSION\s+"([^"]+)"\)', line)
-        if match: return match.group(1)
+    branding_file = os.path.join(folder, "qt-creator", "cmake", "QtCreatorIDEBranding.cmake")
+    if not os.path.isfile(branding_file):
+        sys.exit(
+            "Error: qt-creator submodule is not initialized: missing " + branding_file + "\n"
+            "Initialize it with: git submodule update --init --recursive\n"
+            "Or clone the repository with: git clone --recursive https://github.com/kendryte/canmv_ide.git"
+        )
+    with open(branding_file, encoding="utf-8") as f:
+        for line in reversed(f.readlines()):
+            match = re.search(r'set\(IDE_VERSION\s+"([^"]+)"\)', line)
+            if match:
+                return match.group(1)
+    sys.exit("Error: IDE_VERSION not found in " + branding_file)
 
 def make():
 
@@ -368,6 +399,8 @@ def make():
         sys.exit("Linux Only")
 
     ###########################################################################
+    ideversion = get_ideversion(__folder__)
+
     qtdir = find_qtdir(args.rpi)
     mingwdir = find_mingwdir()
     find_cmakedir()
@@ -375,11 +408,17 @@ def make():
     ifdir = find_ifdir()
     find_windowssdkdir()
 
-    ideversion = get_ideversion(__folder__)
+    if not args.no_build_application and not qtdir:
+        sys.exit("Error: Qt not found. Install Qt 6.5.3 (MinGW) and add its bin directory to PATH (see README.md).")
+    if sys.platform.startswith('win') and not args.no_build_application and not mingwdir:
+        sys.exit("Error: MinGW toolchain not found next to the Qt installation (expected <QtRoot>/Tools/mingw*/bin/gcc.exe).")
+    if not args.no_build_installer and not args.rpi and not sys.platform.startswith('darwin') and not ifdir:
+        sys.exit("Error: Qt Installer Framework not found (expected <QtRoot>/Tools/QtInstallerFramework/<version>/bin).")
 
     builddir = os.path.join(__folder__, "build")
     installdir = os.path.join(builddir, "install")
-    if args.rpi: installdir = os.path.join(builddir, "openmv-ide")
+    if args.rpi:
+        installdir = os.path.join(builddir, "openmv-ide")
 
     if not os.path.exists(builddir):
         os.mkdir(builddir)

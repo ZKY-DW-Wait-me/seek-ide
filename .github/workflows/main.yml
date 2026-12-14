@@ -15,17 +15,27 @@ jobs:
   build:
     runs-on: ${{ matrix.map.os }}
     strategy:
-      matrix:
-        map: [{os: ubuntu-20.04, host: linux, suffix: tar.gz}]
       fail-fast: false
+      matrix:
+        # macOS and Raspberry Pi steps are kept below but are not enabled in the
+        # default matrix: they need additional signing/toolchain validation.
+        map:
+          - {os: ubuntu-22.04, host: linux, suffix: tar.gz}
+          - {os: windows-latest, host: windows, suffix: exe}
+    env:
+      # Windows code-signing secrets are optional. When all required secrets are
+      # present the Windows job builds a signed installer; otherwise (for example
+      # on fork pull requests) it builds unsigned artifacts with
+      # --no-sign-application --no-sign-installer.
+      WINDOWS_SIGNING: "${{ secrets.SM_HOST != '' && secrets.SM_API_KEY != '' && secrets.SM_CLIENT_CERT_PASSWORD != '' && secrets.SM_CLIENT_CERT_FILE_B64 != '' && secrets.SM_CODE_SIGNING_CERT_SHA1_HASH != '' }}"
     steps:
     - name: '⏳ Checkout repository'
-      uses: actions/checkout@v3
+      uses: actions/checkout@v7
       with:
         submodules: recursive
-  
+
     - name: '❖ Install Windows Certificates (1/3)'
-      if: matrix.map.host == 'windows'
+      if: matrix.map.host == 'windows' && env.WINDOWS_SIGNING == 'true'
       env:
           SM_CLIENT_CERT_FILE_B64: ${{ secrets.SM_CLIENT_CERT_FILE_B64 }}
       run: |
@@ -37,11 +47,11 @@ jobs:
       shell: bash
 
     - name: '❖ Install Windows Certificates (2/3)'
-      if: matrix.map.host == 'windows'
-      uses: digicert/ssm-code-signing@v0.0.2
+      if: matrix.map.host == 'windows' && env.WINDOWS_SIGNING == 'true'
+      uses: digicert/ssm-code-signing@v1.2.1
 
     - name: '❖ Install Windows Certificates (3/3)'
-      if: matrix.map.host == 'windows'
+      if: matrix.map.host == 'windows' && env.WINDOWS_SIGNING == 'true'
       env:
         SM_API_KEY: ${{ secrets.SM_API_KEY }}
       run: smksp_cert_sync
@@ -76,7 +86,7 @@ jobs:
       uses: jurplel/install-qt-action@v3
       with:
         aqtversion: '==3.1.*'
-        version: '6.5.1'
+        version: '6.5.3'
         host: 'windows'
         target: 'desktop'
         arch: 'win64_mingw'
@@ -90,7 +100,7 @@ jobs:
       uses: jurplel/install-qt-action@v3
       with:
         aqtversion: '==3.1.*'
-        version: '6.5.1'
+        version: '6.5.3'
         host: 'linux'
         target: 'desktop'
         arch: 'gcc_64'
@@ -104,7 +114,7 @@ jobs:
       uses: jurplel/install-qt-action@v3
       with:
         aqtversion: '==3.1.*'
-        version: '6.5.1'
+        version: '6.5.3'
         host: 'mac'
         target: 'desktop'
         arch: 'clang_64'
@@ -164,8 +174,8 @@ jobs:
         wget https://github.com/openmv/qt-raspi/releases/download/v6.5.1/qt-raspi.tar.gz
         tar -xzvf qt-raspi.tar.gz
 
-    - name: '🏗 Build IDE on Windows'
-      if: matrix.map.host == 'windows'
+    - name: '🏗 Build IDE on Windows (signed)'
+      if: matrix.map.host == 'windows' && env.WINDOWS_SIGNING == 'true'
       env:
         SM_HOST: ${{ secrets.SM_HOST }}
         SM_API_KEY: ${{ secrets.SM_API_KEY }}
@@ -173,15 +183,15 @@ jobs:
         SM_CODE_SIGNING_CERT_SHA1_HASH: ${{ secrets.SM_CODE_SIGNING_CERT_SHA1_HASH }}
       run: python make.py
 
+    - name: '🏗 Build IDE on Windows (unsigned)'
+      if: matrix.map.host == 'windows' && env.WINDOWS_SIGNING != 'true'
+      run: python make.py --no-sign-application --no-sign-installer
+
     - name: '🏗 Build IDE on Linux'
       if: matrix.map.host == 'linux'
       run: |
         sudo apt-get install -y chrpath
-        #python make.py
         python make.py --no-build-installer
-        #version=$(ls build | grep -oP 'openmv-ide-linux-x86_64-\K[0-9]+\.[0-9]+\.[0-9]+(?=\.run)')
-        #cd qt-creator/share/qtcreator
-        #zip -r ../../../build/openmv-ide-resources-${version}.zip examples firmware html models
 
     - name: '🏗 Build IDE on Mac'
       if: matrix.map.host == 'mac'
@@ -193,14 +203,15 @@ jobs:
 
     - name: '⬆ Upload artifacts'
       if: github.event_name != 'pull_request'
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v7
       with:
-        path: 'build/openmv-ide-*.${{ matrix.map.suffix }}'
+        name: canmv-ide-${{ matrix.map.host }}
+        path: 'build/canmv-ide-*.${{ matrix.map.suffix }}'
         if-no-files-found: error
 
     - name: '❖ Remove Windows Certificates'
-      if: matrix.map.host == 'windows'
-      run: rm $SM_CLIENT_CERT_FILE
+      if: matrix.map.host == 'windows' && env.WINDOWS_SIGNING == 'true'
+      run: rm "$SM_CLIENT_CERT_FILE"
       shell: bash
 
     - name: '🍏 Remove Apple Certificates'
@@ -211,13 +222,26 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: write
     steps:
+    - name: '⏳ Checkout repository'
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+
     - name: '🤌 Download artifacts'
-      uses: actions/download-artifact@v3
+      uses: actions/download-artifact@v8
+      with:
+        pattern: canmv-ide-*
+        merge-multiple: true
+        path: artifact
 
     - name: "✏️ Generate release changelog"
       id: changelog
-      uses: mikepenz/release-changelog-builder-action@v3
+      uses: mikepenz/release-changelog-builder-action@v6
       with:
         toTag: ${{ github.sha }}
         configuration: '.github/workflows/changelog.json'
@@ -225,41 +249,52 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     - name: '🔥 Create stable release'
-      uses: softprops/action-gh-release@v1
+      uses: softprops/action-gh-release@v3
       with:
         draft: true
         files: artifact/*
+        fail_on_unmatched_files: true
         body: ${{steps.changelog.outputs.changelog}}
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     - name: '🧹 Remove artifacts'
-      uses: geekyeggo/delete-artifact@v2
+      uses: geekyeggo/delete-artifact@v6
       with:
-        name: 'openmv-ide-*'
+        name: 'canmv-ide-*'
         failOnError: false
 
   development-release:
     needs: build
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') == false
+    # Development releases are refreshed on pushes to the active k230 branch,
+    # never from tag pushes (tags are handled by stable-release).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/k230'
     permissions:
       contents: write
+      pull-requests: read
+      actions: write
     steps:
-    - name: '🤌 Download artifacts'
-      uses: actions/download-artifact@v3
-
-    - name: '🧹 Delete old release'
-      uses: dev-drprasad/delete-tag-and-release@v0.2.1
+    - name: '⏳ Checkout repository'
+      uses: actions/checkout@v7
       with:
-        delete_release: true
-        tag_name: development
+        fetch-depth: 0
+
+    - name: '🤌 Download artifacts'
+      uses: actions/download-artifact@v8
+      with:
+        pattern: canmv-ide-*
+        merge-multiple: true
+        path: artifact
+
+    - name: '🧹 Delete old development release'
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: gh release delete development --repo "${{ github.repository }}" --yes --cleanup-tag || true
 
     - name: "✏️ Generate release changelog"
       id: changelog
-      uses: mikepenz/release-changelog-builder-action@v3
+      uses: mikepenz/release-changelog-builder-action@v6
       with:
         toTag: ${{ github.sha }}
         configuration: '.github/workflows/changelog.json'
@@ -267,11 +302,12 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     - name: '🔥 Create development release'
-      uses: softprops/action-gh-release@v1
+      uses: softprops/action-gh-release@v3
       with:
         draft: false
         name: Development Release
         tag_name: development
+        fail_on_unmatched_files: true
         body: |
             **⚠️ This is a development release, and it may be unstable.**
             ${{steps.changelog.outputs.changelog}}
@@ -280,7 +316,7 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     - name: '🧹 Remove artifacts'
-      uses: geekyeggo/delete-artifact@v2
+      uses: geekyeggo/delete-artifact@v6
       with:
-        name: 'openmv-ide-*'
+        name: 'canmv-ide-*'
         failOnError: false

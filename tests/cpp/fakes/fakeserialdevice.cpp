@@ -74,6 +74,14 @@ QByteArray FakeSerialDevice::readAll()
 
 qint64 FakeSerialDevice::write(const QByteArray &data)
 {
+    if(m_plan && m_plan->failQueryStatusWrite.load(std::memory_order_acquire)
+       && (data.size() >= 2)
+       && (static_cast<quint8>(data.at(0)) == __USBDBG_CMD)
+       && (static_cast<quint8>(data.at(1)) == __USBDBG_QUERY_STATUS))
+    {
+        return -1;
+    }
+
     if(m_plan && m_plan->onWrite)
     {
         m_plan->onWrite(data, *this);

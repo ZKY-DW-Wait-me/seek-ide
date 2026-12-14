@@ -1284,6 +1284,144 @@ private slots:
 
         QVERIFY(port.shutdownThread(1000));
     }
+
+    // N1 follow-up (issue 2a): an armed legacy recovery only authorizes trying
+    // the old-firmware fallback; it must NOT turn a probe WRITE failure into a
+    // successful open. The authorization is consumed and syncRequired remains.
+    void armedLegacyRecoveryProbeWriteFailureDoesNotOpen()
+    {
+        std::shared_ptr<CancelScript> script = std::make_shared<CancelScript>();
+        script->version = QByteArray::fromHex("7102030405060708090a0b0c");
+        script->magic = QByteArray::fromHex("aabbeeff");
+        script->answerSync.store(false, std::memory_order_release);
+        script->answerFw.store(false, std::memory_order_release);
+
+        std::shared_ptr<FakeSerialDevicePlan> plan = makeCancelPlan(script);
+        OpenMVPluginSerialPort port(150, -1, Q_NULLPTR,
+                                    [plan](const QString &name, QObject *parent) {
+                                        return new FakeSerialDevice(plan, name, parent);
+                                    });
+
+        QString openError;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &openError, 5000), qPrintable(openError));
+
+        const PortCommandResult timedOut = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(fwVersionRequest(), FW_VERSION_RESPONSE_LEN, 0, 0),
+            3000);
+        QVERIFY(timedOut.gotResult);
+        QVERIFY(!timedOut.result.m_ok);
+        QVERIFY(port.syncRecoveryRequired());
+
+        // Probe write fails: armed recovery must not open, and must be consumed.
+        plan->failQueryStatusWrite.store(true, std::memory_order_release);
+        QVERIFY(port.armLegacyRecoveryForUnverifiedSession(true));
+
+        QString writeFailError;
+        QVERIFY2(!openFakePort(port, QStringLiteral("fake"), &writeFailError, 6000),
+                 "armed legacy recovery reported success after the QUERY_STATUS probe write failed");
+        QVERIFY2(writeFailError.contains(QStringLiteral("probe failed")), qPrintable(writeFailError));
+        QVERIFY2(writeFailError.contains(QStringLiteral("legacy recovery was not used")), qPrintable(writeFailError));
+        QVERIFY2(writeFailError.contains(QStringLiteral("authorization was consumed")), qPrintable(writeFailError));
+        QVERIFY(!port.lastOpenUsedLegacyRecovery());
+        QVERIFY(port.syncRecoveryRequired());
+
+        // Authorization was consumed: a plain open without re-arming fails and
+        // runs the normal no-marker probe path (probe write now succeeds).
+        plan->failQueryStatusWrite.store(false, std::memory_order_release);
+        QString plainError;
+        QVERIFY2(!openFakePort(port, QStringLiteral("fake"), &plainError, 6000),
+                 "plain open after a failed armed probe was accepted without new authorization");
+        QVERIFY2(plainError.contains(QStringLiteral("QUERY_STATUS")), qPrintable(plainError));
+        QVERIFY(port.syncRecoveryRequired());
+
+        // Explicit re-arming still allows the legacy fallback once the probe can
+        // be written and no marker is observed.
+        QVERIFY(port.armLegacyRecoveryForUnverifiedSession(true));
+        QString legacyError;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &legacyError, 6000), qPrintable(legacyError));
+        QVERIFY(port.lastOpenUsedLegacyRecovery());
+        QVERIFY(!port.syncRecoveryRequired());
+
+        QVERIFY(port.shutdownThread(1000));
+    }
+
+    // N1 follow-up (issue 2b): cancellation during an armed probe is a hard
+    // failure, not a legacy-recovery success. The authorization is consumed and
+    // the cancel flag is cleared so a later open still runs the marker probe.
+    void armedLegacyRecoveryCancelDuringProbeDoesNotOpen()
+    {
+        std::shared_ptr<CancelScript> script = std::make_shared<CancelScript>();
+        script->version = QByteArray::fromHex("8102030405060708090a0b0c");
+        script->magic = QByteArray::fromHex("aabbeeff");
+        script->answerSync.store(false, std::memory_order_release);
+        script->answerFw.store(false, std::memory_order_release);
+
+        std::shared_ptr<FakeSerialDevicePlan> plan = makeCancelPlan(script);
+        OpenMVPluginSerialPort port(150, -1, Q_NULLPTR,
+                                    [plan](const QString &name, QObject *parent) {
+                                        return new FakeSerialDevice(plan, name, parent);
+                                    });
+
+        QString openError;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &openError, 5000), qPrintable(openError));
+
+        const PortCommandResult timedOut = runPortCommand(
+            port,
+            OpenMVPluginSerialPortCommand(fwVersionRequest(), FW_VERSION_RESPONSE_LEN, 0, 0),
+            3000);
+        QVERIFY(timedOut.gotResult);
+        QVERIFY(!timedOut.result.m_ok);
+        QVERIFY(port.syncRecoveryRequired());
+
+        QVERIFY(port.armLegacyRecoveryForUnverifiedSession(true));
+
+        const int queriesBefore = script->queryStatusCount.load(std::memory_order_acquire);
+        bool cancelSent = false;
+        QTimer cancelPoll;
+        cancelPoll.setInterval(10);
+        const QMetaObject::Connection pollConn = connect(&cancelPoll, &QTimer::timeout, this, [&]() {
+            if((!cancelSent) && (script->queryStatusCount.load(std::memory_order_acquire) > queriesBefore))
+            {
+                cancelSent = true;
+                port.cancelCurrentCommand();
+            }
+        });
+        cancelPoll.start();
+
+        QString cancelError;
+        const bool cancelOpenOk = openFakePort(port, QStringLiteral("fake"), &cancelError, 6000);
+
+        cancelPoll.stop();
+        disconnect(pollConn);
+
+        QVERIFY(cancelSent);
+        QVERIFY2(!cancelOpenOk, "armed legacy recovery reported success after the QUERY_STATUS probe was cancelled");
+        QVERIFY2(cancelError.contains(QStringLiteral("cancelled"), Qt::CaseInsensitive), qPrintable(cancelError));
+        QVERIFY2(cancelError.contains(QStringLiteral("legacy recovery was not used")), qPrintable(cancelError));
+        QVERIFY2(cancelError.contains(QStringLiteral("authorization was consumed")), qPrintable(cancelError));
+        QVERIFY(!port.lastOpenUsedLegacyRecovery());
+        QVERIFY(port.syncRecoveryRequired());
+
+        // Authorization consumed and cancel flag cleared: a plain open retries
+        // the normal marker probe, observes no marker, and fails.
+        const int queriesAfterCancel = script->queryStatusCount.load(std::memory_order_acquire);
+        QString plainError;
+        QVERIFY2(!openFakePort(port, QStringLiteral("fake"), &plainError, 6000),
+                 "plain open after cancelled armed probe was accepted without new authorization");
+        QVERIFY(script->queryStatusCount.load(std::memory_order_acquire) > queriesAfterCancel);
+        QVERIFY2(plainError.contains(QStringLiteral("QUERY_STATUS")), qPrintable(plainError));
+        QVERIFY(port.syncRecoveryRequired());
+
+        // Explicit re-arming permits one unverified legacy session.
+        QVERIFY(port.armLegacyRecoveryForUnverifiedSession(true));
+        QString legacyError;
+        QVERIFY2(openFakePort(port, QStringLiteral("fake"), &legacyError, 6000), qPrintable(legacyError));
+        QVERIFY(port.lastOpenUsedLegacyRecovery());
+        QVERIFY(!port.syncRecoveryRequired());
+
+        QVERIFY(port.shutdownThread(1000));
+    }
 };
 
 QTEST_MAIN(TestOpenMVProduction)

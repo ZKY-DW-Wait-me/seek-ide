@@ -29,6 +29,9 @@ struct FakeSerialDevicePlan
     // Atomic so a test callback on the GUI thread can make the next open fail
     // while the serial worker is between phases.
     std::atomic<bool> failOpen{false};
+    // Simulates a transport write failure specifically for the QUERY_STATUS
+    // resynchronization probe (write returns -1).
+    std::atomic<bool> failQueryStatusWrite{false};
 
     std::atomic<int> openCount{0};
     std::atomic<int> destroyCount{0};

@@ -46,6 +46,8 @@ EXPECTED_FUNCTIONAL_TESTS = (
     "cancelledCommandClosesPortAndNextOpenRequiresMarker",
     "unsupportedMarkerRequiresExplicitLegacyRecovery",
     "connectOpenFlowSecondPhaseFailurePreservesError",
+    "armedLegacyRecoveryProbeWriteFailureDoesNotOpen",
+    "armedLegacyRecoveryCancelDuringProbeDoesNotOpen",
 )
 
 

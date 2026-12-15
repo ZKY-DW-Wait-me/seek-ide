@@ -1,0 +1,54 @@
+name: Mirror to Codeberg
+
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-to-codeberg
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Sync GitHub to Codeberg
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -z "$CODEBERG_TOKEN" ]; then
+            echo "Missing secret: CODEBERG_TOKEN"
+            exit 1
+          fi
+
+          git init --bare mirror.git
+          cd mirror.git
+
+          gh_auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$gh_auth"
+
+          git -c "http.extraHeader=Authorization: Basic $gh_auth" fetch \
+            --no-tags \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" \
+            '+refs/heads/*:refs/heads/*' \
+            '+refs/tags/*:refs/tags/*'
+
+          cb_auth="$(printf 'zky_dw:%s' "$CODEBERG_TOKEN" | base64 -w0)"
+          echo "::add-mask::$cb_auth"
+
+          git -c "http.extraHeader=Authorization: Basic $cb_auth" push \
+            --force \
+            'https://codeberg.org/zky_dw/seek-ide.git' \
+            'refs/heads/*:refs/heads/*' \
+            'refs/tags/*:refs/tags/*'
